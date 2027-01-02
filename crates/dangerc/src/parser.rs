@@ -46,7 +46,14 @@ struct Parser {
     deprecations: Vec<Deprecation>,
     /// The procs that were declared `idle`.
     idle: BTreeSet<String>,
+    /// What each `ensures NAME on return { P } unless { U }` of a proc adds to the program: the aux
+    /// word that its returns set, and the invariant that names it.
+    returns: Vec<(AuxGlobal, Invariant)>,
 }
+
+/// The prefix of the aux word that records a broken `ensures NAME on return`. `audit` turns the
+/// comparisons of the statement that sets it, as it does those of an `assert!`.
+pub(crate) const RETURN_BROKE: &str = "__dg_ret_";
 
 /// The function whose body is being parsed into the process that calls it.
 struct Inline {
@@ -436,6 +443,10 @@ fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Prog
     }
     program.not_inlined = std::mem::take(&mut p.not_inlined);
     program.idle = std::mem::take(&mut p.idle);
+    for (aux, claim) in std::mem::take(&mut p.returns) {
+        program.auxes.push(aux);
+        program.invariants.push(claim);
+    }
     // An idle proc's step is whole, as the environment's is: a tick takes and releases its lock in
     // one step, so that each step of it is one tick.
     program.procs.iter_mut().filter(|proc| program.idle.contains(&proc.name)).for_each(|proc| proc.environment = true);
@@ -1051,6 +1062,21 @@ fn stmt(line: u32, source: impl Into<String>, kind: StmtKind) -> Stmt {
     Stmt { line, source: source.into(), kind }
 }
 
+/// Puts `judge` before each `return` of a proc's body, so that a contract on its return is judged
+/// at every one, as at the end.
+fn at_each_return(body: &mut Vec<Stmt>, judge: &Stmt) {
+    let mut k = 0;
+    while k < body.len() {
+        if matches!(body[k].kind, StmtKind::Return) {
+            body.insert(k, judge.clone());
+            k += 1;
+        } else {
+            body[k].children_mut().into_iter().for_each(|child| at_each_return(child, judge));
+        }
+        k += 1;
+    }
+}
+
 /// `aux { assert!(EXPR, "MESSAGE"); }`: how a clause is checked in the model.
 fn aux_assert(expr: &[Token], message: &str, line: u32) -> Stmt {
     let mut code = toks("assert!(", line);
@@ -1541,11 +1567,62 @@ impl Parser {
 
     fn proc_item(&mut self, line: u32) -> Result<Proc> {
         let mut proc = self.proc_header(line)?;
-        let clauses = self.clauses(CLAUSE_WORDS)?;
+        let mut clauses = self.clauses(CLAUSE_WORDS)?;
+        let mut returns = Vec::new();
+        while let Some(contract) = self.return_contract()? {
+            returns.push(contract);
+            clauses.extend(self.clauses(CLAUSE_WORDS)?);
+        }
         proc.body = self.block()?;
         let owner = format!("proc `{}`", proc.name);
         self.apply_clauses(&clauses, &mut proc.body, &[], &owner)?;
+        for (name, expr, line) in returns {
+            if self.returns.iter().any(|(_, claim)| claim.name == name) {
+                return Err(Error::at(line, format!("a second `ensures {name} on return`: give each contract a name of its own")));
+            }
+            let word = format!("{RETURN_BROKE}{name}");
+            let mut set = toks(&format!("{word} |= !("), line);
+            set.extend(expr);
+            set.extend(toks(");", line));
+            let judge = stmt(line, format!("ensures {name} on return"), StmtKind::Aux(set));
+            at_each_return(&mut proc.body, &judge);
+            proc.body.push(judge);
+            let aux = AuxGlobal { name: word.clone(), ty: toks("bool", line), init: toks("false", line), line };
+            let claim = Invariant { name, expr: toks(&format!("!{word}"), line), when: Vec::new(), by: None, pre: PreScope::default() };
+            self.returns.push((aux, claim));
+        }
         Ok(proc)
+    }
+
+    /// `ensures NAME on return { P } unless { U } ..`: what holds each time the proc returns, once
+    /// its last step is taken, unless one of the conditions does. Gives the name, the condition
+    /// `(P) || (U) || ..` and the line.
+    fn return_contract(&mut self) -> Result<Option<(String, Tokens, u32)>> {
+        if !(self.peek_is("ensures") && self.peek_at_is(2, "on") && self.peek_at_is(3, "return")) {
+            return Ok(None);
+        }
+        let line = self.line();
+        self.bump();
+        let name = self.ident()?;
+        self.bump();
+        self.bump();
+        let body = self.braced()?;
+        if body.is_empty() {
+            return Err(Error::at(line, format!("`ensures {name} on return {{ .. }}` needs a condition")));
+        }
+        let mut expr = toks("(", line);
+        expr.extend(clause_expr(&body, &mut Vec::new())?);
+        expr.extend(toks(")", line));
+        while self.eat("unless") {
+            let unless = self.braced()?;
+            if unless.is_empty() {
+                return Err(Error::at(line, format!("`unless {{ .. }}` of `ensures {name} on return` needs a condition")));
+            }
+            expr.extend(toks(" || (", line));
+            expr.extend(clause_expr(&unless, &mut Vec::new())?);
+            expr.extend(toks(")", line));
+        }
+        Ok(Some((name, expr, line)))
     }
 
     /// A P-style machine, desugared to a `proc`: its `var`s become locals, and a loop runs the
@@ -3212,4 +3289,47 @@ fn resolve_goto(s: &mut Stmt, states: &[String]) -> Result<()> {
         stmt(s.line, s.source.clone(), StmtKind::Rust(toks("__dg_entered = false;", s.line))),
     ]);
     Ok(())
+}
+
+#[cfg(test)]
+mod return_contracts {
+    use crate::ast::StmtKind;
+
+    fn parsed(source: &str) -> crate::ast::Program {
+        super::parse(crate::lexer::lex(source).unwrap()).unwrap()
+    }
+
+    /// A contract on return is a claim of its own name, over an aux word that each return of the
+    /// proc sets when neither the condition nor an `unless` holds there.
+    #[test]
+    fn a_contract_on_return_is_judged_at_every_return_and_names_a_claim() {
+        let program = parsed(
+            "shared x: u64 = 0;\nshared failed: bool = false;\n\
+             proc p[i in 0..2] ensures wrote on return { x >= 1 } unless { failed } unless { i == 7 } {\n\
+             if load failed { return; }\n store x = 1;\n}\n",
+        );
+        let claim = program.invariants.iter().find(|c| c.name == "wrote").expect("the contract is a claim");
+        assert_eq!(crate::lexer::render(&claim.expr), "! __dg_ret_wrote");
+        assert!(program.auxes.iter().any(|a| a.name == "__dg_ret_wrote"));
+        let mut judges = Vec::new();
+        fn find(body: &[crate::ast::Stmt], out: &mut Vec<String>) {
+            for s in body {
+                if let StmtKind::Aux(t) = &s.kind {
+                    out.push(crate::lexer::render(t));
+                }
+                s.children().into_iter().for_each(|c| find(c, out));
+            }
+        }
+        find(&program.procs[0].body, &mut judges);
+        assert_eq!(judges.len(), 2, "one before the `return`, one at the end: {judges:?}");
+        assert!(judges.iter().all(|j| j.contains("__dg_ret_wrote |= ! ( ( x >= 1 ) || ( failed ) || ( i == 7 ) )")), "{judges:?}");
+    }
+
+    #[test]
+    fn two_contracts_on_return_with_one_name_are_refused() {
+        let source = "shared x: u64 = 0;\nproc p ensures a on return { x == 1 } { store x = 1; }\nproc q ensures a on return { x == 1 } { store x = 1; }\n";
+        let Err(error) = super::parse(crate::lexer::lex(source).unwrap()) else { panic!("a second contract of one name is refused") };
+        let error = error.to_string();
+        assert!(error.contains("a second `ensures a on return`"), "{error}");
+    }
 }

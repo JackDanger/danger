@@ -152,12 +152,35 @@ struct Turn {
     place: String,
     line: u32,
     what: String,
+    /// For the judge of a contract on return: its name and the comparison's place in it. The judge
+    /// stands at every return, and each copy is the same claim, so one break turns them all.
+    contract: Option<(String, usize)>,
 }
 
 fn turn_assertions(body: &mut [Stmt], proc: &str, state: &dyn Fn(&str) -> bool, found: &mut Vec<Turn>) {
     for s in body {
         let line = s.line;
         if let StmtKind::Aux(tokens) | StmtKind::Rust(tokens) = &mut s.kind {
+            // `__dg_ret_NAME |= !(COND);`: the judge of `ensures NAME on return`, turned as an assertion
+            // is. Its break changes what the program records, so it is searched as one of an assertion.
+            if let Some(name) = tokens.first().and_then(|t| t.text.strip_prefix(crate::parser::RETURN_BROKE)).map(str::to_owned) {
+                let Some(open) = tokens.iter().position(|t| t.is("(")) else { continue };
+                let end = crate::rename::group_end(tokens, open);
+                let cond: Tokens = tokens[open + 1..end - 1].to_vec();
+                let mut asked = cond.clone();
+                let mut turns = Vec::new();
+                for (at, place, how) in comparisons(&cond, state) {
+                    let key = Some((name.clone(), at));
+                    let number = found.iter().position(|t| t.contract == key).unwrap_or_else(|| {
+                        found.push(Turn { proc: proc.to_string(), place, line, what: format!("{how} in the contract `{name}`"), contract: key });
+                        found.len() - 1
+                    });
+                    turns.push((at, format!("{ASK}({LATER}{number})")));
+                }
+                turn(&mut asked, turns);
+                tokens.splice(open + 1..end - 1, asked);
+                continue;
+            }
             let starts: Vec<usize> = (0..tokens.len()).filter(|&i| tokens[i].is("assert") && tokens.get(i + 1).is_some_and(|t| t.is("!"))).collect();
             for at in starts.into_iter().rev() {
                 let end = crate::rename::group_end(tokens, at + 2);
@@ -167,7 +190,7 @@ fn turn_assertions(body: &mut [Stmt], proc: &str, state: &dyn Fn(&str) -> bool, 
                 for (at, place, how) in comparisons(cond, state) {
                     turns.push((at, format!("{ASK}({LATER}{})", found.len())));
                     let shown = render(cond).replace(" . ", ".").replace("* ", "*");
-                    found.push(Turn { proc: proc.to_string(), place, line, what: format!("{how} in `assert!({shown})`") });
+                    found.push(Turn { proc: proc.to_string(), place, line, what: format!("{how} in `assert!({shown})`"), contract: None });
                 }
                 // Without a message of its own it would print the condition with the breaks in it.
                 let shown = (!turns.is_empty() && parts.len() == 1).then(|| format!(", \"{{}}\", {:?}", format!("assertion failed: {}", pretty(cond))));

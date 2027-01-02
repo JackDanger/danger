@@ -345,6 +345,32 @@ to the next, so these moments are the ones another process could act in:
 - **A caught panic** is no step: what comes before it, its message and the code that catches it stay in one.
 - **The end of a process** is no step: `done()` holds once the process's last step is over.
 
+### Contracts on return
+
+A claim can also say what holds each time a process returns: at the end of its body and at every
+`return`. An invariant cannot say that without a flag that the body sets by hand, and a `property`
+says only that something happens in the end.
+
+```danger
+proc detach[i in 0..N]
+    ensures own_sync on return { (visible >> i) & 1 == 1 } unless { failed }
+{ .. }
+```
+
+- `ensures NAME on return { P }` is a claim named `NAME`. It is judged in the state just after the
+  step that returns, and it is broken if `P` is false there. Each `unless { U }` is a condition under
+  which the return owes nothing, such as a failure the operation reports: the claim is `P || U || ..`.
+- `P` and `U` read what the process's own code reads at that point: its index, its locals, and the
+  `shared` and `aux` state. So a contract can name the partition that this call detached.
+- Once broken, it stays broken: the report's trace ends at the return that broke it.
+- `expect [bug] => violates NAME;`, `accept NAME: ..;` and `danger coverage` name it as they name an
+  invariant. `danger check` and `danger prove` judge it, and `danger audit` turns each comparison in
+  it around, as it does those of an `assert!`, to see that a run tests it.
+- A contract without `on return`, `ensures NAME { P }`, is an assertion at the end of the body: a
+  failure of it is a `panic`, not a claim of its own.
+
+See [examples/detach_sync.dg](../examples/detach_sync.dg) and [Contracts on return](claims.md#contracts-on-return).
+
 ## Specs and refinement
 
 ```danger

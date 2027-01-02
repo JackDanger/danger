@@ -390,13 +390,11 @@ Requests from a downstream storage engine whose concurrency, retention and cost 
 Danger, and whose C++ only performs effects (Keeper and S3 requests, file IO). Each is something its
 agents now do by hand.
 
-- **Contracts on an entry point.** A claim can say what holds while a run goes on, or that something
-  happens in the end, but nothing states what holds when an operation returns to its caller. A change
-  stopped every statement's own sync from collecting garbage. After DETACH PARTITION returned, the
-  detached parts stayed invisible until a later background pass. Every proof still passed and only an
-  integration test caught it. Done when a proc's step, or a plan's statement, can declare
-  `ensures P on return` (under stated `unless` conditions). `check` and `prove` judge it at each return,
-  `audit` mutates it, and a missing one can be listed (next entry).
+- **Contracts on a plan statement's return.** A `proc` can say `ensures NAME on return { P } unless { U }`
+  (examples/detach_sync.dg), and a plan statement cannot. `--shared` replays only held values and users,
+  and a statement that ends has run all of its DAG by construction, so what it owes is another statement:
+  DETACH's own sync. Done when an executor can say `ensures NAME on return of VALUE { runs OTHER }`, and
+  `--shared` fails at an `end SID` of VALUE with no statement of OTHER begun and ended inside it.
 - **Claims linked to requirements.** The engine's requirements live in a Markdown file of IDs
   (`R-C3`, `P3`). Which claim covers which requirement is a comment, if it is written down at all. Done
   when a claim can carry `covers "R-C3"`, and `danger coverage --requirements FILE` lists each requirement

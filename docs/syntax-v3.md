@@ -152,6 +152,7 @@ verdict     := "proved" claim ["given" IDENT {"," IDENT}] | "unproved" claim | "
 claim       := IDENT | IDENT "." IDENT                                (a claim, or SPEC.CLAIM)
 
 clause      := Rattle's clauses: "requires" antt | "ensures" [IDENT] antt | "total_if" antt | ..
+             | "ensures" IDENT "on" "return" "{" expr "}" {"unless" "{" expr "}"}   (a proc's, docs/syntax.md#contracts-on-return)
 ```
 
 | Item | Meaning |

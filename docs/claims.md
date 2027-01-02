@@ -29,6 +29,23 @@ those up to a limit that the prover chose and `reason` names, which includes the
 or a send to the step before it, as the search does. `--fine` is there to test that joining: with it both
 wait until the step is over and are then steps of their own, for the proof as for the search.
 
+## Contracts on return
+
+`ensures NAME on return { P } unless { U }` on a `proc` is a claim about what an operation leaves
+behind for its caller: `P` holds in the state just after each step in which the process returns,
+unless `U` does. It has the statuses above, as an invariant has. A change that stops a DROP from
+doing its own cleanup passes every invariant, since a later background pass still cleans up, and
+every `eventually`, for the same reason. It breaks a contract on the DROP's return.
+
+- `check` reports a broken contract with the run that ends at the return.
+- `prove` proves it by induction, as an invariant: a fact about where the process stands before it
+  returns may be needed, as a `lemma`.
+- `audit` turns each comparison of `P` and `U` around. A turn that no run notices is `untested`:
+  either no return reaches it, or an `unless` always holds there.
+
+Write a `variant` that leaves the duty out, with `expect [VARIANT] => violates NAME;`. The syntax is
+in [syntax.md](syntax.md#contracts-on-return).
+
 ## After a failure
 
 The local search does not stop at the first failure. It prints that trace at once and goes on, so that one
