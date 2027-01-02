@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-proof-kit.sh [--release-library] [--program BAZEL_TARGET | --extend KIT]
+usage="usage: rattle-proof-kit.sh [--release-library] [--unwind] [--program BAZEL_TARGET | --extend KIT]
 
 Runs on the build host, as \`DANGER_BUILD_HOST\`'s shell reads it:
   sh -c \"\$DANGER_BUILD_HOST\" < scripts/rattle-proof-kit.sh
@@ -45,16 +45,18 @@ kit made before kits held them; give --release-library exactly when KIT's librar
   RATTLE_PROOFS_ROOT  where kits are kept (default DANGER_FORK_ROOT/proofs)"
 
 program=//tests/first_programs/word_frequency:word_frequency
-settings=() link=current mode=debug extend=
+settings=() link=current mode=debug unwind= extend=
 while [ $# -gt 0 ]; do
   case $1 in
     --program) program=$2; shift 2 ;;
-    --release-library) settings=(--//bazel:library_debug_assertions=false); link=current-release; mode=release; shift ;;
+    --release-library) settings+=(--//bazel:library_debug_assertions=false); link=current-release; mode=release; shift ;;
+    --unwind) settings+=(--//bazel:panic_unwind=true); unwind=1; shift ;;
     --extend) extend=$(realpath "$2"); shift 2 ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
 done
+[ -z "$unwind" ] || link="$link-unwind"
 
 fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
@@ -119,6 +121,13 @@ EOF
   for crate in "${crates[@]}"; do
     mkdir -p "$staging/library/$crate"
     for kind in "${crate_files[@]}"; do cp -L --link "$bin/library/$crate/$crate.$kind" "$staging/library/$crate/"; done
+    if [ -n "$unwind" ]; then
+      for opt_kind in rtb.unwind theorem.unwind; do
+        if [ -f "$bin/library/$crate/$crate.$opt_kind" ]; then
+          cp -L --link "$bin/library/$crate/$crate.$opt_kind" "$staging/library/$crate/"
+        fi
+      done
+    fi
   done
   cp -RL --link "$bin/bazel/checked_logic" "$bin/bazel/checked_linux_logic" "$bin/bazel/logic.hashes" "$bin/bazel/linux_logic.hashes" "$staging/bazel/"
   while IFS='=' read -r _ path; do
@@ -143,6 +152,7 @@ add_library_references() {
     cp -RL "$library_sources/$crate" "$staging/src/library/$crate"
     local mode_options=() interfaces=()
     [ "$mode" = release ] && mode_options=(--no-debug-assertions "$crate")
+    [ -n "$unwind" ] && mode_options+=(--panic unwind)
     for lower in ${below[$crate]}; do
       interfaces+=(--interface "$staging/library/$lower/$lower.rti" --codegen-interface "$staging/library/$lower/$lower.rtc")
     done
@@ -180,6 +190,7 @@ smoke() {
   for crate in core std; do interfaces+=(--interface "$staging/library/$crate/$crate.rti" --codegen-interface "$staging/library/$crate/$crate.rtc"); done
   for crate in "${crates[@]}"; do contracts+=(--contracts "$staging/library/$crate/$crate.contracts"); done
   "${DANGER_LIMIT:-timeout}" 10m env -C "$staging/src" "$staging/rattle" theorem --crate-name "$name" --edition "$name/2021" \
+    ${unwind:+--panic unwind} \
     --output "$cache/theorem" --threads 4 --logic-hashes "$staging/bazel/logic.hashes" "${logic[@]}" \
     --checked-logic "$staging/bazel/checked_logic" "${interfaces[@]}" "${contracts[@]}" --untracked "$cache/$name.rs" \
     > "$cache/log" 2>&1

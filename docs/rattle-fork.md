@@ -50,10 +50,9 @@ Point `DANGER_BUILD_HOST` at a shell on that host, and the scripts run there.
 
 ## Principles
 
-1. **Never fork the backends.**
-   - All native meaning comes from desugaring into ordinary Rattle that calls a Danger library.
-   - The 490k lines of `compiler/backend` stay byte-identical to upstream, so every upstream speed
-     and correctness fix merges cleanly.
+1. **Minimize backend changes.**
+   - All model meaning comes from desugaring into ordinary Rattle that calls a Danger library.
+   - `compiler/backend` differs from upstream only for isolated opt-in features (such as `--panic unwind`, gated off under the default `--panic abort`), keeping upstream speed and correctness fixes straightforward to merge.
 2. **Add Danger's syntax with contextual words, not keywords.**
    - New keywords would mean changing `KEYWORDS` and its perfect-hash `SLOTS` table in
      `compiler/syntax/src/keyword.rt`, and re-proving it.
@@ -90,7 +89,7 @@ lists what it lacks. Each gap that matters to Danger, and what the fork does abo
 | crates.io, Cargo, build scripts, procedural macros | None | Inherited. A Danger program can use only Rattle's standard library and what is vendored as source. |
 | `union`, `repr(packed)`, `asm!` | Missing | Inherited. `static mut` and `include_bytes!` are in the Rust dialect only; Danger's `shared` state never needed `static mut`. |
 | Line tables and unwind tables for debuggers and profilers | Function names only | Inherited, so a native-side failure has no source line. The model side is unaffected: its traces name source lines. |
-| Maintenance, tooling, community | A research preview, unmaintained | The fork carries Rattle alone. Keeping the backends byte-identical keeps upstream fixes mergeable if any arrive. |
+| Maintenance, tooling, community | A research preview, unmaintained | The fork carries Rattle alone. Keeping backend diffs minimal and gated keeps upstream fixes mergeable if any arrive. |
 
 The prototype, which emits Rust, has every row's Rust column. The fork trades those for Rattle's
 compile speed, its proofs and its more permissive borrow checker.

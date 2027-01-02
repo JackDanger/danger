@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const PLAN_VERSION: &str = "fast-plan-v13";
+const PLAN_VERSION: &str = "fast-plan-v14";
 
 struct LazyAlone {
     package_dir: PathBuf,
@@ -92,6 +92,7 @@ struct FastPlan {
     rattle_stamp: FileStamp,
     stdlib_key: String,
     panics: super::panic::Panics,
+    root_unwinds: BTreeMap<PathBuf, bool>,
     watched_files: Vec<(PathBuf, Option<FileStamp>)>,
     local_dirs: Vec<PathBuf>,
     local: Listing,
@@ -153,13 +154,17 @@ fn mark_unwind_source(text: &str) -> String {
     if super::panic::has_attribute(text) {
         return text.to_owned();
     }
-    if text.starts_with("#!") && !text.starts_with("#![") {
-        if let Some((first, rest)) = text.split_once('\n') {
-            return format!("{first}\n#![panic(unwind)] {rest}");
+    let (bom, body) = match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => ("\u{FEFF}", rest),
+        None => ("", text),
+    };
+    if body.starts_with("#!") && !body.starts_with("#![") {
+        if let Some((first, rest)) = body.split_once('\n') {
+            return format!("{bom}{first}\n#![panic(unwind)] {rest}");
         }
-        return format!("{text}\n#![panic(unwind)]\n");
+        return format!("{bom}{body}\n#![panic(unwind)]\n");
     }
-    format!("#![panic(unwind)] {text}")
+    format!("{bom}#![panic(unwind)] {body}")
 }
 
 fn sync_marked_root(path: &Path) -> Result<(), String> {
@@ -220,7 +225,7 @@ fn build_here(
             &tc,
             request.target,
             request.release,
-            plan.panics != super::panic::Panics::Abort,
+            plan.panics,
         )
         .ok()?;
         refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key)
@@ -454,7 +459,7 @@ pub(super) fn watch_local_rattle(
             &tc,
             request.target,
             request.release,
-            plan.panics != super::panic::Panics::Abort,
+            plan.panics,
         )
         .ok()?;
         refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key)
@@ -619,7 +624,7 @@ fn make_plan(
     let panics = super::panic::resolve(&graph, &units_initial, request)?;
     let unwinds = panics != super::panic::Panics::Abort;
     let (stdlib_key, stdlib_specs) =
-        daemon::ensure_stdlib_built(tc, request.target, request.release, unwinds)?;
+        daemon::ensure_stdlib_built(tc, request.target, request.release, panics)?;
     let stdlib_key = stdlib_key.as_str();
     let stdlib_specs = &stdlib_specs;
     let started = Instant::now();
@@ -1003,7 +1008,7 @@ fn make_plan(
         }
     }
 
-    if unwinds {
+    if panics != super::panic::Panics::Abort {
         extra_options.push("--panic".to_string());
         extra_options.push("unwind".to_string());
         if panics == super::panic::Panics::UnwindAll {
@@ -1053,6 +1058,15 @@ fn make_plan(
     }
 
     watch_set.retain(|path, _| local.files.binary_search_by(|(p, _)| p.cmp(path)).is_err());
+    let mut root_unwinds = BTreeMap::new();
+    for alone in &prepared.alone {
+        if let Some((_, pkg_dir)) = &alone.scope.source_dir {
+            let root_path = pkg_dir.join(&alone.root);
+            let has_attr = fs::read_to_string(&root_path)
+                .is_ok_and(|text| super::panic::has_attribute(&text));
+            root_unwinds.insert(root_path, has_attr);
+        }
+    }
     let alone: Vec<LazyAlone> = prepared.alone.into_iter().filter_map(LazyAlone::from_alone).collect();
 
     let release = if request.release { "-release" } else { "" };
@@ -1081,6 +1095,7 @@ fn make_plan(
         rattle_stamp,
         stdlib_key: stdlib_key_owned.clone(),
         panics,
+        root_unwinds,
         watched_files: watch_set.into_iter().collect(),
         local_dirs,
         local,
@@ -1370,6 +1385,12 @@ fn restage(plan: &FastPlan, path: &Path, is_new: bool, staged: &mut HashSet<Path
         known += 1;
         let alone = entry.get()?;
         let Some(place) = alone.place(path) else { continue };
+        if place == alone.root {
+            let expected = plan.root_unwinds.get(path).copied()?;
+            if super::panic::has_attribute(&text) != expected {
+                return None;
+            }
+        }
         if is_new && !is_found(alone, place, path) {
             // Code may still name it.
             if plan.names.keys().any(|it| it.starts_with(&entry.package_dir)) {
@@ -1545,6 +1566,9 @@ fn save_plan(path: &Path, plan: &FastPlan) -> Result<(), String> {
     ));
     out.push_str(&format!("stdlib={}\n", plan.stdlib_key));
     out.push_str(&format!("panics={}\n", panics_label(plan.panics)));
+    for (root, has_attr) in &plan.root_unwinds {
+        out.push_str(&format!("root_unwind={}|{}\n", root.display(), u8::from(*has_attr)));
+    }
     for (p, st) in &plan.watched_files {
         let st_s = st.map(FileStamp::encode).unwrap_or_else(|| "absent".into());
         out.push_str(&format!("watch={}|{st_s}\n", p.display()));
@@ -1612,6 +1636,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
     let mut rattle = None;
     let mut stdlib_key = None;
     let mut panics = None;
+    let mut root_unwinds = BTreeMap::new();
     let mut watched_files = Vec::new();
     let mut local_dirs = Vec::new();
     let mut local = Listing::default();
@@ -1643,6 +1668,15 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
             }
             "stdlib" => stdlib_key = Some(val.to_string()),
             "panics" => panics = Some(parse_panics_label(val)?),
+            "root_unwind" => {
+                let (p, flag) = val.rsplit_once('|')?;
+                let has_attr = match flag {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                };
+                root_unwinds.insert(PathBuf::from(p), has_attr);
+            }
             "watch" => {
                 let (p, st) = val.rsplit_once('|')?;
                 watched_files.push((PathBuf::from(p), stamp_if_any(st)?));
@@ -1695,6 +1729,7 @@ fn load_plan(path: &Path) -> Option<FastPlan> {
         rattle_stamp,
         stdlib_key: stdlib_key?,
         panics: panics?,
+        root_unwinds,
         watched_files,
         local_dirs,
         local,
@@ -1814,6 +1849,7 @@ mod tests {
             rattle_stamp: FileStamp::of(&sub_file).unwrap(),
             stdlib_key: "std".to_string(),
             panics: crate::cargo::panic::Panics::Abort,
+            root_unwinds: BTreeMap::from([(sub_file.clone(), false)]),
             watched_files: Vec::new(),
             local_dirs: vec![ws.clone(), sub.clone()],
             local: Listing::default(),
@@ -1839,8 +1875,19 @@ mod tests {
         assert!(staged.contains(&units.join("sub_pkg/src/lib.rs")));
 
         let mut edited = HashSet::new();
-        edited.insert(sub_file);
+        edited.insert(sub_file.clone());
         assert!(restage_again(&plan, &edited, &mut staged).is_some());
+
+        fs::write(&sub_file, "#![panic(unwind)]\npub fn sub() -> i32 { 2 }\n").unwrap();
+        assert!(restage(&plan, &sub_file, false, &mut staged).is_none());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn mark_unwind_source_preserves_bom_and_shebang() {
+        let input = "\u{FEFF}#!/usr/bin/env run\nfn main() {}\n";
+        let marked = mark_unwind_source(input);
+        assert_eq!(marked, "\u{FEFF}#!/usr/bin/env run\n#![panic(unwind)] fn main() {}\n");
+        assert_eq!(mark_unwind_source(&marked), marked);
     }
 }

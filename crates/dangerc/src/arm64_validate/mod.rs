@@ -55,8 +55,8 @@ pub use self::expectations::{
 };
 
 use self::binary::{
-    addr_in_sections, parse_binary, read_u32_le, symbol_at, symbol_matches_name, ParsedBinary,
-    SymbolRange, TextSection,
+    addr_in_sections, parse_binary, ranges_overlap, read_u32_le, symbol_at, symbol_matches_name,
+    ParsedBinary, SymbolRange, TextSection,
 };
 #[cfg(test)]
 use self::binary::{
@@ -260,50 +260,141 @@ pub struct RelinkReport {
     pub normalized_sha256: String,
 }
 
-/// in the same symbol, optionally followed by `ADD`/`SUB`/`LDR` targeting `rn`).
+/// Matches a local ADR/ADRP-derived switch-table jump with register dataflow.
 fn br_matches_switch_table(
     section: &TextSection,
     idx: usize,
     rn: u8,
     symbols: &[SymbolRange],
 ) -> bool {
+    if rn >= 31 {
+        return false;
+    }
     let cur_vaddr = section.vaddr + (idx as u64) * 4;
     let cur_sym = symbol_at(symbols, cur_vaddr);
-    let lookback_start = idx.saturating_sub(6);
-    let mut saw_adr = false;
-    let mut writes_rn = false;
+    let lookback_start = idx.saturating_sub(8);
+    let mut tainted: u32 = 0;
     for prev_idx in lookback_start..idx {
         let prev_vaddr = section.vaddr + (prev_idx as u64) * 4;
         if symbol_at(symbols, prev_vaddr) != cur_sym {
+            tainted = 0;
             continue;
         }
-        let off = prev_idx * 4;
-        let prev_word = u32::from_le_bytes([
-            section.bytes[off],
-            section.bytes[off + 1],
-            section.bytes[off + 2],
-            section.bytes[off + 3],
-        ]);
+        let Some(prev_word) = read_text_word(section, prev_idx) else {
+            continue;
+        };
         match decode_word(prev_word) {
             DecodedInsn::Adr { rd, .. } => {
-                saw_adr = true;
-                if rd == rn {
-                    writes_rn = true;
+                if rd < 31 {
+                    tainted |= 1u32 << rd;
                 }
             }
-            DecodedInsn::AddSubImm { rd, .. } | DecodedInsn::AddSubReg { rd, .. } => {
-                if rd == rn {
-                    writes_rn = true;
+            DecodedInsn::AddSubImm { rd, rn: src, .. } => {
+                if rd < 31 {
+                    let src_tainted = src < 31 && (tainted & (1u32 << src)) != 0;
+                    if src_tainted {
+                        tainted |= 1u32 << rd;
+                    } else {
+                        tainted &= !(1u32 << rd);
+                    }
                 }
             }
-            DecodedInsn::PlainLoad if (prev_word & 0x1F) as u8 == rn => {
-                writes_rn = true;
+            DecodedInsn::AddSubReg { rd, rn: a, rm: b, .. } => {
+                if rd < 31 {
+                    let derived = (a < 31 && (tainted & (1u32 << a)) != 0)
+                        || (b < 31 && (tainted & (1u32 << b)) != 0);
+                    if derived {
+                        tainted |= 1u32 << rd;
+                    } else {
+                        tainted &= !(1u32 << rd);
+                    }
+                }
+            }
+            DecodedInsn::PlainLoad => {
+                let rt = (prev_word & 0x1F) as u8;
+                let base = ((prev_word >> 5) & 0x1F) as u8;
+                if rt < 31 {
+                    let base_tainted = base < 31 && (tainted & (1u32 << base)) != 0;
+                    if base_tainted {
+                        tainted |= 1u32 << rt;
+                    } else {
+                        tainted &= !(1u32 << rt);
+                    }
+                }
+            }
+            DecodedInsn::B { .. }
+            | DecodedInsn::Bl { .. }
+            | DecodedInsn::Blr { .. }
+            | DecodedInsn::Ret { .. } => {
+                tainted = 0;
             }
             _ => {}
         }
     }
-    saw_adr && writes_rn
+    (tainted & (1u32 << rn)) != 0
 }
+
+fn br_matches_rattle_long_jump(
+    parsed: &ParsedBinary,
+    section: &TextSection,
+    idx: usize,
+    rn: u8,
+) -> bool {
+    if rn != 16 || idx < 3 || !parsed.image_base.is_multiple_of(4) || !section.vaddr.is_multiple_of(4) {
+        return false;
+    }
+    let cur_sym = symbol_at(&parsed.symbols, section.vaddr + (idx as u64) * 4);
+    for wi in (idx - 3)..=idx {
+        if symbol_at(&parsed.symbols, section.vaddr + (wi as u64) * 4) != cur_sym {
+            return false;
+        }
+    }
+    let (Some(w0), Some(w1), Some(w2)) = (
+        read_text_word(section, idx - 3),
+        read_text_word(section, idx - 2),
+        read_text_word(section, idx - 1),
+    ) else {
+        return false;
+    };
+    if (w0 & 0xFFE0_001F) != 0xD280_0010
+        || (w1 & 0xFFE0_001F) != 0xF2A0_0010
+        || w2 != 0x8B10_0370
+    {
+        return false;
+    }
+    let lo = ((w0 >> 5) & 0xFFFF) as u64;
+    let hi = ((w1 >> 5) & 0xFFFF) as u64;
+    let off = (hi << 16) | lo;
+    if !off.is_multiple_of(4) {
+        return false;
+    }
+    let Some(target) = parsed.image_base.checked_add(off) else {
+        return false;
+    };
+    addr_in_sections(&parsed.sections, target)
+}
+
+const LOOKUP_TAIL: [u32; 19] = [
+    0xD280_000B, // movz x11, #0
+    0xEB0A_017F, // cmp x11, x10
+    0x5400_01E2, // b.hs miss (+60)
+    0x8B0A_016C, // add x12, x11, x10
+    0xD341_FD8C, // lsr x12, x12, #1
+    0xD37C_ED8D, // lsl x13, x12, #4
+    0x8B0D_012D, // add x13, x9, x13
+    0xB940_01AE, // ldr w14, [x13]
+    0xEB00_01DF, // cmp x14, x0
+    0x5400_0083, // b.lo go_right (+16)
+    0x5400_00A8, // b.hi go_left (+20)
+    0xAA0D_03E0, // mov x0, x13
+    0xD65F_03C0, // ret
+    0x9100_058B, // add x11, x12, #1
+    0x17FF_FFF3, // b loop_top (-52)
+    0xAA0C_03EA, // mov x10, x12
+    0x17FF_FFF1, // b loop_top (-60)
+    0xD280_0000, // movz x0, #0
+    0xD65F_03C0, // ret
+];
 
 const PHASE2_TAKE_PAD: [u32; 16] = [
     0xB940_068A, // ldr w10, [x20, #4]
@@ -324,6 +415,54 @@ const PHASE2_TAKE_PAD: [u32; 16] = [
     0xD61F_0200, // br x16
 ];
 
+fn branch_target_vaddr(vaddr: u64, offset: i32) -> Option<u64> {
+    u64::try_from((vaddr as i128).checked_add(offset as i128)?).ok()
+}
+
+fn decode_rattle_call_before(
+    parsed: &ParsedBinary,
+    section: &TextSection,
+    end_idx: usize,
+) -> Option<(usize, u64)> {
+    if end_idx >= 4 {
+        let s = end_idx - 4;
+        if let (Some(w0), Some(w1), Some(w2), Some(w3)) = (
+            read_text_word(section, s),
+            read_text_word(section, s + 1),
+            read_text_word(section, s + 2),
+            read_text_word(section, s + 3),
+        ) {
+            if (w0 & 0xFFE0_001F) == 0xD280_0010
+                && (w1 & 0xFFE0_001F) == 0xF2A0_0010
+                && w2 == 0x8B10_0370
+                && w3 == 0xD63F_0200
+            {
+                let lo = ((w0 >> 5) & 0xFFFF) as u64;
+                let hi = ((w1 >> 5) & 0xFFFF) as u64;
+                let off = (hi << 16) | lo;
+                if off.is_multiple_of(4) {
+                    let target = parsed.image_base.checked_add(off)?;
+                    if addr_in_sections(&parsed.sections, target) {
+                        return Some((s, target));
+                    }
+                }
+            }
+        }
+    }
+    if end_idx >= 1 {
+        let s = end_idx - 1;
+        let call_word = read_text_word(section, s)?;
+        if let DecodedInsn::Bl { offset } = decode_word(call_word) {
+            let call_vaddr = section.vaddr.checked_add((s as u64).checked_mul(4)?)?;
+            let target = branch_target_vaddr(call_vaddr, offset)?;
+            if target % 4 == 0 && addr_in_sections(&parsed.sections, target) {
+                return Some((s, target));
+            }
+        }
+    }
+    None
+}
+
 fn read_text_word(section: &TextSection, idx: usize) -> Option<u32> {
     let off = idx.checked_mul(4)?;
     read_u32_le(&section.bytes, off).ok()
@@ -331,8 +470,8 @@ fn read_text_word(section: &TextSection, idx: usize) -> Option<u32> {
 
 fn read_vaddr_word(sections: &[TextSection], vaddr: u64) -> Option<u32> {
     for section in sections {
-        let end = section.vaddr.saturating_add(section.bytes.len() as u64);
-        if vaddr >= section.vaddr && vaddr.saturating_add(4) <= end {
+        let end = section.vaddr.checked_add(section.bytes.len() as u64)?;
+        if vaddr >= section.vaddr && vaddr.checked_add(4)? <= end {
             let off = (vaddr - section.vaddr) as usize;
             return read_u32_le(&section.bytes, off).ok();
         }
@@ -340,11 +479,22 @@ fn read_vaddr_word(sections: &[TextSection], vaddr: u64) -> Option<u32> {
     None
 }
 
-fn ro_slice_at(parsed: &ParsedBinary, vaddr: u64) -> Option<&[u8]> {
+fn ro_slice_at(parsed: &ParsedBinary, vaddr: u64, min_len: usize) -> Option<&[u8]> {
     for seg in &parsed.ro_segments {
-        let end = seg.vaddr.saturating_add(seg.bytes.len() as u64);
+        let end = seg.vaddr.checked_add(seg.bytes.len() as u64)?;
         if vaddr >= seg.vaddr && vaddr < end {
             let off = (vaddr - seg.vaddr) as usize;
+            let avail = seg.bytes.len().checked_sub(off)?;
+            if avail < min_len {
+                return None;
+            }
+            if parsed
+                .writable_ranges
+                .iter()
+                .any(|&(ws, wl)| ranges_overlap(vaddr, min_len as u64, ws, wl))
+            {
+                return None;
+            }
             return Some(&seg.bytes[off..]);
         }
     }
@@ -357,7 +507,7 @@ fn verify_rattle_unwind_phase2(
     idx: usize,
     rn: u8,
 ) -> Result<bool, String> {
-    if rn != 16 || idx < 15 {
+    if rn != 16 || idx < 15 || !parsed.image_base.is_multiple_of(4) || !section.vaddr.is_multiple_of(4) {
         return Ok(false);
     }
     let cur_sym = symbol_at(&parsed.symbols, section.vaddr + (idx as u64) * 4);
@@ -371,77 +521,101 @@ fn verify_rattle_unwind_phase2(
             return Ok(false);
         }
     }
-
-    let search_start = seq_start.saturating_sub(30);
-    let mut lookup_vaddr: Option<u64> = None;
-    for pos in (search_start..seq_start.saturating_sub(5)).rev() {
-        if symbol_at(&parsed.symbols, section.vaddr + (pos as u64) * 4) != cur_sym {
-            continue;
-        }
-        if read_text_word(section, pos) != Some(0xF940_0260)
-            || read_text_word(section, pos + 1) != Some(0xCB1B_0000)
-        {
-            continue;
-        }
-        let call_idx = pos + 2;
-        let call_vaddr = section.vaddr + (call_idx as u64) * 4;
-        let Some(call_word) = read_text_word(section, call_idx) else {
-            continue;
-        };
-        let (target, after_call) = match decode_word(call_word) {
-            DecodedInsn::Bl { offset } => (
-                (call_vaddr as i64).wrapping_add(offset as i64) as u64,
-                call_idx + 1,
-            ),
-            _ => {
-                let (Some(w0), Some(w1), Some(w2), Some(w3)) = (
-                    Some(call_word),
-                    read_text_word(section, call_idx + 1),
-                    read_text_word(section, call_idx + 2),
-                    read_text_word(section, call_idx + 3),
-                ) else {
-                    continue;
-                };
-                if (w0 & 0xFFE0_001F) != 0xD280_0010
-                    || (w1 & 0xFFE0_001F) != 0xF2A0_0010
-                    || w2 != 0x8B10_0370
-                    || w3 != 0xD63F_0200
-                {
-                    continue;
-                }
-                let lo = ((w0 >> 5) & 0xFFFF) as u64;
-                let hi = ((w1 >> 5) & 0xFFFF) as u64;
-                (parsed.image_base.wrapping_add((hi << 16) | lo), call_idx + 4)
-            }
-        };
-        if after_call + 4 > seq_start {
-            continue;
-        }
-        let Some(cbz_word) = read_text_word(section, after_call) else {
-            continue;
-        };
-        if !matches!(
-            decode_word(cbz_word),
-            DecodedInsn::Cbz {
-                rt: 0,
-                non_zero: false,
-                ..
-            }
-        ) {
-            continue;
-        }
-        if read_text_word(section, after_call + 1) == Some(0xAA00_03F4)
-            && read_text_word(section, after_call + 2) == Some(0xB940_0A89)
-            && read_text_word(section, after_call + 3) == Some(0xD350_5D29)
-        {
-            lookup_vaddr = Some(target);
-            break;
+    let Some(take_pad_vaddr) = section.vaddr.checked_add((seq_start as u64) * 4) else {
+        return Err("Rattle unwind phase-2 landing-pad address overflow".into());
+    };
+    let Some(abort_vaddr) = section.vaddr.checked_add(((seq_start + 16) as u64) * 4) else {
+        return Err("Rattle unwind phase-2 abort label address overflow".into());
+    };
+    if seq_start < 18 {
+        return Err("Rattle unwind phase-2 landing-pad transfer is missing its verified loop preamble".into());
+    }
+    let b_loop_idx = seq_start - 1;
+    let cbz_step_idx = seq_start - 2;
+    let (Some(b_loop_word), Some(cbz_step_word)) = (
+        read_text_word(section, b_loop_idx),
+        read_text_word(section, cbz_step_idx),
+    ) else {
+        return Err("Rattle unwind phase-2 loop branch is truncated".into());
+    };
+    let cbz_step_vaddr = section.vaddr.checked_add((cbz_step_idx as u64) * 4).ok_or("overflow")?;
+    if !matches!(
+        decode_word(cbz_step_word),
+        DecodedInsn::Cbz {
+            rt: 0,
+            non_zero: false,
+            offset
+        } if branch_target_vaddr(cbz_step_vaddr, offset) == Some(abort_vaddr)
+    ) {
+        return Err("Rattle unwind phase-2 step cbz does not target abort label".into());
+    }
+    let Some((step_call_start, _step_target)) = decode_rattle_call_before(parsed, section, cbz_step_idx) else {
+        return Err("Rattle unwind phase-2 is missing a verified call to RT_UNWIND_STEP".into());
+    };
+    if step_call_start < 14 {
+        return Err("Rattle unwind phase-2 dispatch sequence is truncated".into());
+    }
+    let d_start = step_call_start - 12;
+    let d_cbz_vaddr = section.vaddr.checked_add((d_start as u64) * 4).ok_or("overflow")?;
+    let d_eq1_vaddr = section.vaddr.checked_add(((d_start + 5) as u64) * 4).ok_or("overflow")?;
+    let d_eq2_vaddr = section.vaddr.checked_add(((d_start + 7) as u64) * 4).ok_or("overflow")?;
+    let d_eq3_vaddr = section.vaddr.checked_add(((d_start + 9) as u64) * 4).ok_or("overflow")?;
+    let dispatch_ok = matches!(
+        read_text_word(section, d_start).map(decode_word),
+        Some(DecodedInsn::Cbz { rt: 0, non_zero: false, offset })
+            if branch_target_vaddr(d_cbz_vaddr, offset) == Some(abort_vaddr)
+    ) && read_text_word(section, d_start + 1) == Some(0xAA00_03F4)
+        && read_text_word(section, d_start + 2) == Some(0xB940_0A89)
+        && read_text_word(section, d_start + 3) == Some(0xD350_5D29)
+        && read_text_word(section, d_start + 4) == Some(0xF100_053F)
+        && matches!(
+            read_text_word(section, d_start + 5).map(decode_word),
+            Some(DecodedInsn::BCond { cond: 0, offset })
+                if branch_target_vaddr(d_eq1_vaddr, offset) == Some(take_pad_vaddr)
+        )
+        && read_text_word(section, d_start + 6) == Some(0xF100_093F)
+        && matches!(
+            read_text_word(section, d_start + 7).map(decode_word),
+            Some(DecodedInsn::BCond { cond: 0, offset })
+                if branch_target_vaddr(d_eq2_vaddr, offset) == Some(take_pad_vaddr)
+        )
+        && read_text_word(section, d_start + 8) == Some(0xF100_0D3F)
+        && matches!(
+            read_text_word(section, d_start + 9).map(decode_word),
+            Some(DecodedInsn::BCond { cond: 0, offset })
+                if branch_target_vaddr(d_eq3_vaddr, offset) == Some(take_pad_vaddr)
+        )
+        && read_text_word(section, d_start + 10) == Some(0xAA13_03E0)
+        && read_text_word(section, d_start + 11) == Some(0xAA14_03E1);
+    if !dispatch_ok {
+        return Err("Rattle unwind phase-2 action dispatch does not match expected sequence".into());
+    }
+    let Some((lookup_call_start, lookup_addr)) = decode_rattle_call_before(parsed, section, d_start) else {
+        return Err("Rattle unwind phase-2 landing-pad transfer is missing its verified lookup call".into());
+    };
+    if lookup_call_start < 2 {
+        return Err("Rattle unwind phase-2 loop preamble is truncated".into());
+    }
+    let loop_top_idx = lookup_call_start - 2;
+    if read_text_word(section, loop_top_idx) != Some(0xF940_0260)
+        || read_text_word(section, loop_top_idx + 1) != Some(0xCB1B_0000)
+    {
+        return Err("Rattle unwind phase-2 loop top does not match expected cursor PC load".into());
+    }
+    let loop_top_vaddr = section.vaddr.checked_add((loop_top_idx as u64) * 4).ok_or("overflow")?;
+    let b_loop_vaddr = section.vaddr.checked_add((b_loop_idx as u64) * 4).ok_or("overflow")?;
+    if !matches!(
+        decode_word(b_loop_word),
+        DecodedInsn::B { offset } if branch_target_vaddr(b_loop_vaddr, offset) == Some(loop_top_vaddr)
+    ) {
+        return Err("Rattle unwind phase-2 loop back-edge does not target loop top".into());
+    }
+    for wi in loop_top_idx..=idx {
+        if symbol_at(&parsed.symbols, section.vaddr + (wi as u64) * 4) != cur_sym {
+            return Err("Rattle unwind phase-2 spans across symbol boundaries".into());
         }
     }
 
-    let Some(lookup_addr) = lookup_vaddr else {
-        return Err("Rattle unwind phase-2 landing-pad transfer is missing its verified lookup preamble".into());
-    };
     let (Some(l0), Some(l1), Some(l2), Some(l3), Some(l4), Some(l5)) = (
         read_vaddr_word(&parsed.sections, lookup_addr),
         read_vaddr_word(&parsed.sections, lookup_addr.wrapping_add(4)),
@@ -465,18 +639,29 @@ fn verify_rattle_unwind_phase2(
             "Rattle unwind lookup routine at {lookup_addr:#x} does not match expected RT_UNWIND_TABLES loader"
         ));
     }
+    for (ti, &expected) in LOOKUP_TAIL.iter().enumerate() {
+        let addr = lookup_addr
+            .checked_add(((6 + ti) as u64) * 4)
+            .ok_or("Rattle unwind lookup address overflow")?;
+        if read_vaddr_word(&parsed.sections, addr) != Some(expected) {
+            return Err(format!(
+                "Rattle unwind lookup routine at {lookup_addr:#x} diverges from expected binary search at word {}",
+                6 + ti
+            ));
+        }
+    }
     let table_off = (((l2 >> 5) & 0xFFFF) as u64) << 16 | (((l1 >> 5) & 0xFFFF) as u64);
-    let table_vaddr = parsed.image_base.wrapping_add(table_off);
-    let Some(table) = ro_slice_at(parsed, table_vaddr) else {
+    let table_vaddr = parsed
+        .image_base
+        .checked_add(table_off)
+        .ok_or("Rattle unwind table address overflow")?;
+    let Some(header) = ro_slice_at(parsed, table_vaddr, 16) else {
         return Err("Rattle unwind table is missing or resides in a writable segment".into());
     };
-    if table.len() < 16 {
-        return Err("Rattle unwind table header is truncated".into());
-    }
-    let count = read_u32_le(table, 0)? as usize;
-    let h1 = read_u32_le(table, 4)?;
-    let h2 = read_u32_le(table, 8)?;
-    let h3 = read_u32_le(table, 12)?;
+    let count = read_u32_le(header, 0)? as usize;
+    let h1 = read_u32_le(header, 4)?;
+    let h2 = read_u32_le(header, 8)?;
+    let h3 = read_u32_le(header, 12)?;
     if h1 != 0 || h2 != 0 || h3 != 0 {
         return Err("Rattle unwind table header has non-zero reserved fields".into());
     }
@@ -484,11 +669,11 @@ fn verify_rattle_unwind_phase2(
         .checked_mul(16)
         .and_then(|n| n.checked_add(16))
         .ok_or("Rattle unwind table entry count overflows")?;
-    if total_bytes > table.len() {
+    let Some(table) = ro_slice_at(parsed, table_vaddr, total_bytes) else {
         return Err(format!(
-            "Rattle unwind table ({count} entries, {total_bytes} bytes) extends past read-only segment"
+            "Rattle unwind table ({count} entries, {total_bytes} bytes) extends past read-only segment or overlaps writable memory"
         ));
-    }
+    };
     let mut prev_ret = 0u32;
     for i in 0..count {
         let base = 16 + i * 16;
@@ -499,7 +684,10 @@ fn verify_rattle_unwind_phase2(
         if reserved != 0 {
             return Err(format!("Rattle unwind table entry {i} has non-zero reserved word"));
         }
-        let call_ret_vaddr = parsed.image_base.wrapping_add(call_ret_off as u64);
+        let call_ret_vaddr = parsed
+            .image_base
+            .checked_add(call_ret_off as u64)
+            .ok_or("Rattle unwind table call_ret_off overflows")?;
         if call_ret_off % 4 != 0 || !addr_in_sections(&parsed.sections, call_ret_vaddr) {
             return Err(format!(
                 "Rattle unwind table entry {i} has misaligned or out-of-bounds call_ret_off {call_ret_off:#x}"
@@ -514,16 +702,29 @@ fn verify_rattle_unwind_phase2(
         let gpr_saved = frame_meta & 0xFF;
         let fp_saved = (frame_meta >> 8) & 0xFF;
         let action = (frame_meta >> 16) & 0xFF;
-        if gpr_saved > 7 || fp_saved > 8 || action > 5 || (frame_meta >> 24) != 0 {
+        if gpr_saved > 7 || fp_saved > 8 || action > 4 || (frame_meta >> 24) != 0 {
             return Err(format!(
                 "Rattle unwind table entry {i} has invalid frame_meta {frame_meta:#010x}"
             ));
         }
+        if matches!(action, 0 | 4) && pad_off != 0 {
+            return Err(format!(
+                "Rattle unwind table entry {i} with action {action} must have pad_off == 0 (got {pad_off:#x})"
+            ));
+        }
         if pad_off != 0 {
-            let pad_vaddr = parsed.image_base.wrapping_add(pad_off as u64);
+            let pad_vaddr = parsed
+                .image_base
+                .checked_add(pad_off as u64)
+                .ok_or("Rattle unwind table pad_off overflows")?;
             if pad_off % 4 != 0 || !addr_in_sections(&parsed.sections, pad_vaddr) {
                 return Err(format!(
                     "Rattle unwind table entry {i} has misaligned or out-of-bounds pad_off {pad_off:#x}"
+                ));
+            }
+            if pad_vaddr >= loop_top_vaddr && pad_vaddr < abort_vaddr {
+                return Err(format!(
+                    "Rattle unwind table entry {i} targets inside emit_phase2 ({pad_vaddr:#x})"
                 ));
             }
         } else if matches!(action, 1..=3) {
@@ -798,6 +999,7 @@ fn evaluate_binary(
                     counts.indirect_branch += 1;
                     if contract.forbid_unverified_indirect_br
                         && !br_matches_switch_table(section, idx, rn, &parsed.symbols)
+                        && !br_matches_rattle_long_jump(&parsed, section, idx, rn)
                     {
                         match verify_rattle_unwind_phase2(&parsed, section, idx, rn) {
                             Ok(true) => {}

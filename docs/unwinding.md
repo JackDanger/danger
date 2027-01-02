@@ -98,9 +98,9 @@ Each claim below is marked by how it is known:
 
 | # | Question | Decision |
 |---|---|---|
-| 1 | Where cleanup paths come from | The front end writes them as ordinary MIR: a check after each call that may unwind, guarding a tail of drops. No new statement. A few library functions with known ids give the checks their meaning. `mir-llvm` turns each check into an `invoke` and a landing pad. |
+| 1 | Where cleanup paths come from | The front end writes them as ordinary MIR: a check after each call that may unwind, guarding a tail of drops. No new statement. A few library functions with known ids give the checks their meaning. `mir-llvm` turns each check into an `invoke` and a landing pad; Rattle's native backends lower them directly to landing pads and sorted `RT_UNWIND_TABLES`. |
 | 2 | Linear values | A call site with a live linear value is a barrier. A panic whose search reaches a barrier aborts at the panic point, before any destructor runs. |
-| 3 | Runtime | LLVM's libunwind, linked statically, with Danger's own personality function in C. A program that links native libraries takes `libgcc_s` in its place. Two-phase. Exception objects come from a per-thread pool. |
+| 3 | Runtime | On LLVM, LLVM's libunwind is linked statically, with Danger's own personality function in C (a program that links native libraries takes `libgcc_s` in its place). On Rattle's native backends, a built-in two-phase unwinder walks compact sorted `RT_UNWIND_TABLES` in read-only memory (`proofs/src/NativeUnwind.antt`). Exception objects come from a per-thread pool. |
 | 4 | Library | Safe library code, with no `unsafe` and no write to an invariant-carrying field, may be unwound through, decided by the compiler. Library code with `unsafe` is a barrier until a proof goal for it checks. No function is ever cleared by audit. A Rust crate's own `unsafe` code passes a panic on when `Cargo.toml` asks ("Rust crates that unwind as rustc's"). The Rust dialect's `Mutex` poisons as Rust's does, and `join` returns `Err`. |
 | 5 | Mixing | An abort crate's frames are barriers. Library functions are compiled once per caller mode, so an abort crate's code does not change. `extern "C"` is a barrier both ways. `"C-unwind"` is refused until the C ABI path exists. |
 | 6 | Model | A panic is local control flow, not a transition. A caught panic is ordinary behavior. A panic that reaches a barrier or a thread's root is a violation, as now. |
@@ -124,7 +124,7 @@ reaches the library's. A build without it compiles today's library, byte for byt
 
 No crate unwinds unless it says so, a `.rs` root included, so that a program's meaning never
 changes because a build switch flipped. `rustc` refuses the attribute, so a comparison with
-`rustc` strips the line, and the `.dg` emitter writes it only for the LLVM backend, and only when
+`rustc` strips the line, and the `.dg` emitter writes it for the Rattle native and LLVM backends, and only when
 the `.dg` program asks.
 
 - **`cfg(panic = "unwind")` and `cfg(panic = "abort")`** hold as the build's setting says. A `.rt`
@@ -142,14 +142,16 @@ the `.dg` program asks.
   `specs/Formats/InterfaceContents.antt`), and a crate refuses a dependency built with the other
   setting: "a dependency was built with the other `--panic` setting". The driver's cache key
   (`options_of`) includes it.
-- **How `danger build` sets it.** The manifest setting passes `--panic unwind` for the program and its
+- **How `danger build` sets it.** The manifest setting passes `--panic unwind` and `--unwind-as-rust` for the program and its
   library, and writes the attribute into every crate's staged root. The attribute alone passes
-  the same option and leaves the other crates as barriers.
+  `--panic unwind` and leaves the other crates as barriers.
 - **Rattle's native backends implement `--panic unwind`.** `build`, `object`,
   `link`, `arm64-link`, and `verdict` accept `--panic unwind` on x86-64 Linux,
   aarch64 Linux, and arm64 macOS. `verdict` enforces strict barriers (refusing
   `--unwind-as-rust` and `--image`). Hosted x86-64 `--image` links with
   `--panic unwind` fail closed and direct callers to `--backend llvm`.
+  Note that coroutine `Role::LeavesPoll` sites unwind under LLVM but currently
+  collapse to barriers (aborting on panic) on the x86-64 baseline and ARM64 native backends.
 - **Barriers are decided by `mir-llvm` and Rattle's native backends from the compiler's facts in the `.unwind` file** ("Where
   barriers come from", section 2), never from MIR alone. The library is
   compiled once per setting, so an instance's key does not change.
@@ -161,8 +163,8 @@ the `.dg` program asks.
 **A new MIR statement, such as `Cleanup(protected, on_unwind)`, is ruled out by three facts.**
 
 - 331 files under `compiler/backend` name `Statement::` variants (**read**: `grep -rl`). Their
-  exhaustive matches would need a new arm, and [rattle-fork.md](rattle-fork.md) principle 1 keeps
-  those files byte-identical to upstream.
+  exhaustive matches would need a new arm, and [rattle-fork.md](rattle-fork.md) principle 1 minimizes
+  backend diffs to gated opt-in paths.
 - `compiler/mir/src/body.rt` proves its packed form against `Rattle.mir.specs.Internal.Shapes`
   and gives each statement a meaning in `RattleLanguage.Syntax` (**read**: the `ghost` imports and
   the `ensures` clauses of `BodyBuf`). A new variant changes the trusted semantics that the
@@ -533,7 +535,8 @@ each target and linked statically.**
 - Writing an unwinder is ruled out. It would be about 1,500 lines of trusted C that interprets
   DWARF, and libunwind is the one LLVM's own output is tested against.
 - x86-64 and AArch64 Linux both use DWARF call-frame information in `.eh_frame` and the same
-  two-phase interface, so one design covers both. The only per-target facts are the two
+  two-phase interface on the LLVM backend (`mir-llvm`), while Rattle's native x86-64 and ARM64
+  backends emit compact sorted `RT_UNWIND_TABLES` in read-only memory (`proofs/src/NativeUnwind.antt`). The only per-target facts on LLVM are the two
   registers that carry the exception pointer and selector into a landing pad: RAX and RDX, X0 and
   X1.
 
@@ -945,8 +948,7 @@ fails the gate blocks the milestone that caused it.
 
 ## 8. Verdicts
 
-An unwind build has a second meaning and no backend theorem. A verdict for one says so, and says
-how far the first meaning's results carry.
+- **Unwind verdicts** (`rattle verdict --panic unwind`) check contracts on the abort elaboration, enforce strict barriers (refusing `--unwind-as-rust`), and rely on `proofs/src/NativeUnwind.antt` for the native unwinder and barrier soundness.
 
 ```
 mutual_exclusion: holds                         checked, workers = 3
@@ -1037,7 +1039,7 @@ a barrier.
 - every existing program's `.ll` is byte-identical to before;
 - `differential.sh` still reports 0 disagreements;
 - the library's MIR under Rattle's backends passes the upstream tests;
-- `rattle build` on a crate with `#![panic(unwind)]` fails with the message of "The setting".
+- On `mir-llvm` (LLVM backend), `rattle build` on a crate with `#![panic(unwind)]` requires `--panic unwind` (Rattle's native backends support `--panic unwind` directly).
 
 **U4. Tails.** A new `compiler/elaborate/src/drops/unwind.rt` adds an unwind exit to `Tails` at each call and plans
 its releases with `Flow`. `compiler/lower` writes the check. The interpreter gains the reference

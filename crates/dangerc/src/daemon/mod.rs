@@ -1625,17 +1625,20 @@ mod tests {
             std::fs::write(sub.join("mod.rt"), b"pub fn f() {}\n").unwrap();
         }
         let tc = LocalToolchain { rattle, sources: sources.clone(), mir_cache: cache };
-        let k1 = stdlib_key(&tc, Target::Aarch64, false, false).unwrap();
-        let k2 = stdlib_key(&tc, Target::Aarch64, false, false).unwrap();
+        let k1 = stdlib_key(&tc, Target::Aarch64, false, crate::cargo::panic::Panics::Abort).unwrap();
+        let k2 = stdlib_key(&tc, Target::Aarch64, false, crate::cargo::panic::Panics::Abort).unwrap();
         assert_eq!(k1, k2);
-        let k_unwind = stdlib_key(&tc, Target::Aarch64, false, true).unwrap();
+        let k_unwind = stdlib_key(&tc, Target::Aarch64, false, crate::cargo::panic::Panics::UnwindMarked).unwrap();
+        let k_unwind_all = stdlib_key(&tc, Target::Aarch64, false, crate::cargo::panic::Panics::UnwindAll).unwrap();
         assert_ne!(k1, k_unwind);
+        assert_ne!(k1, k_unwind_all);
+        assert_ne!(k_unwind, k_unwind_all);
         let nested_file = sources.join("library/core/src/nested/mod.rt");
         std::fs::write(&nested_file, b"pub fn f() { let _ = 1; }\n").unwrap();
-        let k3 = stdlib_key(&tc, Target::Aarch64, false, false).unwrap();
+        let k3 = stdlib_key(&tc, Target::Aarch64, false, crate::cargo::panic::Panics::Abort).unwrap();
         assert_ne!(k1, k3);
         std::fs::write(sources.join("library/core/src/nested/extra.rt"), b"pub fn g() {}\n").unwrap();
-        let k4 = stdlib_key(&tc, Target::Aarch64, false, false).unwrap();
+        let k4 = stdlib_key(&tc, Target::Aarch64, false, crate::cargo::panic::Panics::Abort).unwrap();
         assert_ne!(k3, k4);
         let _ = std::fs::remove_dir_all(&root);
     }

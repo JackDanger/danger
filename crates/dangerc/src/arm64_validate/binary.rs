@@ -64,10 +64,21 @@ pub(super) struct ParsedBinary {
     pub(super) image_base: u64,
     pub(super) sections: Vec<TextSection>,
     pub(super) ro_segments: Vec<ReadOnlySegment>,
+    pub(super) writable_ranges: Vec<(u64, u64)>,
     pub(super) symbols: Vec<SymbolRange>,
     pub(super) wx_violations: Vec<String>,
     pub(super) entry_point: Option<u64>,
     pub(super) entry_violation: Option<String>,
+}
+
+pub(super) fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let (Some(a_end), Some(b_end)) = (a_start.checked_add(a_len), b_start.checked_add(b_len)) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
@@ -129,6 +140,8 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
     }
     let mut sections = Vec::new();
     let mut ro_segments = Vec::new();
+    let mut writable_ranges = Vec::new();
+    let mut exec_ranges = Vec::new();
     let mut raw_syms: Vec<(u64, String)> = Vec::new();
     let mut wx_violations = Vec::new();
     let mut text_seg_base: Option<(u64, u64)> = None;
@@ -149,11 +162,45 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
         if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
             let segname_hdr = parse_fixed_name(&bytes[cursor + 8..cursor + 24]);
             let vmaddr = read_u64_le(bytes, cursor + 24)?;
+            let vmsize = read_u64_le(bytes, cursor + 32)?;
             let fileoff = read_u64_le(bytes, cursor + 40)?;
             let filesize = read_u64_le(bytes, cursor + 48)?;
             let maxprot = read_u32_le(bytes, cursor + 56)?;
             let initprot = read_u32_le(bytes, cursor + 60)?;
             let nsects = read_u32_le(bytes, cursor + 64)? as usize;
+
+            if vmsize > 0 && filesize > vmsize {
+                return Err(format!(
+                    "Mach-O segment `{segname_hdr}` has filesize {filesize:#x} > vmsize {vmsize:#x}"
+                ));
+            }
+            if vmsize > 0 && vmaddr.checked_add(vmsize).is_none() {
+                return Err(format!(
+                    "Mach-O segment `{segname_hdr}` virtual range overflows u64"
+                ));
+            }
+            if filesize > 0 {
+                let foff = usize::try_from(fileoff)
+                    .map_err(|_| format!("Mach-O segment `{segname_hdr}` fileoff overflows usize"))?;
+                let fsize = usize::try_from(filesize)
+                    .map_err(|_| format!("Mach-O segment `{segname_hdr}` filesize overflows usize"))?;
+                let end = foff
+                    .checked_add(fsize)
+                    .filter(|&e| e <= bytes.len())
+                    .ok_or_else(|| format!("Mach-O segment `{segname_hdr}` extends past end of file"))?;
+                if (initprot & VM_PROT_WRITE) == 0 && (maxprot & VM_PROT_WRITE) == 0 {
+                    ro_segments.push(ReadOnlySegment {
+                        vaddr: vmaddr,
+                        bytes: bytes[foff..end].to_vec(),
+                    });
+                }
+            }
+            if vmsize > 0 && ((initprot | maxprot) & VM_PROT_WRITE) != 0 {
+                writable_ranges.push((vmaddr, vmsize));
+            }
+            if vmsize > 0 && ((initprot | maxprot) & VM_PROT_EXECUTE) != 0 {
+                exec_ranges.push((segname_hdr.to_string(), vmaddr, vmsize));
+            }
 
             if segname_hdr == "__TEXT" {
                 text_seg_base = Some((vmaddr, fileoff));
@@ -163,20 +210,6 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 wx_violations.push(format!(
                     "Mach-O W^X violation on segment `{segname_hdr}` (initprot={initprot:#x}, maxprot={maxprot:#x})"
                 ));
-            }
-            if filesize > 0
-                && (initprot & VM_PROT_WRITE) == 0
-                && (maxprot & VM_PROT_WRITE) == 0
-            {
-                if let (Ok(foff), Ok(fsize)) = (usize::try_from(fileoff), usize::try_from(filesize))
-                {
-                    if let Some(end) = foff.checked_add(fsize).filter(|&e| e <= bytes.len()) {
-                        ro_segments.push(ReadOnlySegment {
-                            vaddr: vmaddr,
-                            bytes: bytes[foff..end].to_vec(),
-                        });
-                    }
-                }
             }
 
             let mut sect_off = cursor + 72;
@@ -236,6 +269,27 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
     if sections.is_empty() {
         return Err("Mach-O binary has no __TEXT,__text section".into());
     }
+    for (segname, es, el) in &exec_ranges {
+        for &(ws, wl) in &writable_ranges {
+            if ranges_overlap(*es, *el, ws, wl) {
+                wx_violations.push(format!(
+                    "Mach-O W^X overlap: executable segment `{segname}` overlaps writable range {ws:#x}..{:#x}",
+                    ws.saturating_add(wl)
+                ));
+            }
+        }
+    }
+    for sect in &sections {
+        for &(ws, wl) in &writable_ranges {
+            if ranges_overlap(sect.vaddr, sect.bytes.len() as u64, ws, wl) {
+                wx_violations.push(format!(
+                    "Mach-O W^X overlap: __TEXT,__text at {:#x} overlaps writable range {ws:#x}..{:#x}",
+                    sect.vaddr,
+                    ws.saturating_add(wl)
+                ));
+            }
+        }
+    }
 
     let mut entry_point = None;
     let mut entry_violation = None;
@@ -283,6 +337,7 @@ fn parse_macho64(bytes: &[u8]) -> Result<ParsedBinary, String> {
         image_base,
         sections,
         ro_segments,
+        writable_ranges,
         symbols,
         wx_violations,
         entry_point,
@@ -313,62 +368,105 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
 
     let mut wx_violations = Vec::new();
     let mut ro_segments = Vec::new();
+    let mut writable_ranges = Vec::new();
+    let mut exec_ranges = Vec::new();
     let mut pt_exec_sections = Vec::new();
     let mut min_load_vaddr: Option<u64> = None;
-    if e_phoff != 0 && e_phnum > 0 && e_phentsize >= 56 {
-        if let Some(ph_end) = e_phoff.checked_add(e_phentsize.saturating_mul(e_phnum)) {
-            if ph_end <= bytes.len() {
-                for p in 0..e_phnum {
-                    let ph = e_phoff + p * e_phentsize;
-                    let p_type = read_u32_le(bytes, ph)?;
-                    let p_flags = read_u32_le(bytes, ph + 4)?;
-                    if p_type == PT_LOAD {
-                        let p_offset = read_u64_le(bytes, ph + 8)?;
-                        let p_vaddr = read_u64_le(bytes, ph + 16)?;
-                        let p_filesz = read_u64_le(bytes, ph + 32)?;
-                        min_load_vaddr = Some(
-                            min_load_vaddr.map_or(p_vaddr, |cur| cur.min(p_vaddr)),
-                        );
-                        if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
-                            wx_violations.push(format!(
-                                "ELF64 W^X violation on PT_LOAD[{p}] (p_flags={p_flags:#x})"
-                            ));
-                        }
-                        if p_filesz > 0 {
-                            if let (Ok(off), Ok(fsize)) =
-                                (usize::try_from(p_offset), usize::try_from(p_filesz))
-                            {
-                                if let Some(end) = off.checked_add(fsize).filter(|&e| e <= bytes.len())
-                                {
-                                    if (p_flags & PF_W) == 0 {
-                                        ro_segments.push(ReadOnlySegment {
-                                            vaddr: p_vaddr,
-                                            bytes: bytes[off..end].to_vec(),
-                                        });
-                                    }
-                                    if (p_flags & PF_X) != 0 {
-                                        pt_exec_sections.push(TextSection {
-                                            vaddr: p_vaddr,
-                                            bytes: bytes[off..end].to_vec(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
+    if e_phnum > 0 {
+        if e_phoff == 0 || e_phentsize < 56 {
+            return Err("ELF64 binary has invalid program header table metadata".into());
+        }
+        let ph_bytes = e_phentsize
+            .checked_mul(e_phnum)
+            .ok_or("ELF64 program header table size overflows")?;
+        let ph_end = e_phoff
+            .checked_add(ph_bytes)
+            .filter(|&e| e <= bytes.len())
+            .ok_or("ELF64 program header table extends past end of file")?;
+        let _ = ph_end;
+        for p in 0..e_phnum {
+            let ph = e_phoff + p * e_phentsize;
+            let p_type = read_u32_le(bytes, ph)?;
+            let p_flags = read_u32_le(bytes, ph + 4)?;
+            if p_type == PT_LOAD {
+                let p_offset = read_u64_le(bytes, ph + 8)?;
+                let p_vaddr = read_u64_le(bytes, ph + 16)?;
+                let p_filesz = read_u64_le(bytes, ph + 32)?;
+                let p_memsz = read_u64_le(bytes, ph + 40)?;
+                if p_filesz > p_memsz {
+                    return Err(format!(
+                        "ELF64 PT_LOAD[{p}] has p_filesz {p_filesz:#x} > p_memsz {p_memsz:#x}"
+                    ));
+                }
+                if p_memsz > 0 && p_vaddr.checked_add(p_memsz).is_none() {
+                    return Err(format!("ELF64 PT_LOAD[{p}] virtual range overflows u64"));
+                }
+                if (p_flags & PF_X) != 0 && p_memsz > p_filesz {
+                    return Err(format!(
+                        "ELF64 executable PT_LOAD[{p}] has unbacked BSS (p_memsz {p_memsz:#x} > p_filesz {p_filesz:#x})"
+                    ));
+                }
+                min_load_vaddr = Some(
+                    min_load_vaddr.map_or(p_vaddr, |cur| cur.min(p_vaddr)),
+                );
+                if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                    wx_violations.push(format!(
+                        "ELF64 W^X violation on PT_LOAD[{p}] (p_flags={p_flags:#x})"
+                    ));
+                }
+                if p_memsz > 0 && (p_flags & PF_W) != 0 {
+                    writable_ranges.push((p_vaddr, p_memsz));
+                }
+                if p_memsz > 0 && (p_flags & PF_X) != 0 {
+                    exec_ranges.push((p, p_vaddr, p_memsz));
+                }
+                if p_filesz > 0 {
+                    let off = usize::try_from(p_offset)
+                        .map_err(|_| format!("ELF64 PT_LOAD[{p}] p_offset overflows usize"))?;
+                    let fsize = usize::try_from(p_filesz)
+                        .map_err(|_| format!("ELF64 PT_LOAD[{p}] p_filesz overflows usize"))?;
+                    let end = off
+                        .checked_add(fsize)
+                        .filter(|&e| e <= bytes.len())
+                        .ok_or_else(|| format!("ELF64 PT_LOAD[{p}] extends past end of file"))?;
+                    if (p_flags & PF_W) == 0 {
+                        ro_segments.push(ReadOnlySegment {
+                            vaddr: p_vaddr,
+                            bytes: bytes[off..end].to_vec(),
+                        });
                     }
+                    if (p_flags & PF_X) != 0 {
+                        pt_exec_sections.push(TextSection {
+                            vaddr: p_vaddr,
+                            bytes: bytes[off..end].to_vec(),
+                        });
+                    }
+                }
+            }
+        }
+        for (p, es, el) in &exec_ranges {
+            for &(ws, wl) in &writable_ranges {
+                if ranges_overlap(*es, *el, ws, wl) {
+                    wx_violations.push(format!(
+                        "ELF64 W^X overlap: executable PT_LOAD[{p}] overlaps writable range {ws:#x}..{:#x}",
+                        ws.saturating_add(wl)
+                    ));
                 }
             }
         }
     }
 
-    let mut sections = Vec::new();
+    let mut sh_exec_sections = Vec::new();
     let mut symbols = Vec::new();
     if e_shoff != 0 && e_shnum > 0 {
         if e_shentsize < 64 {
             return Err("ELF64 binary has invalid section header entry size".into());
         }
+        let sh_bytes = e_shentsize
+            .checked_mul(e_shnum)
+            .ok_or("ELF64 section header table size overflows")?;
         let _sh_end = e_shoff
-            .checked_add(e_shentsize.saturating_mul(e_shnum))
+            .checked_add(sh_bytes)
             .filter(|&e| e <= bytes.len())
             .ok_or("ELF64 section header table extends past end of file")?;
 
@@ -398,7 +496,7 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 if let Ok(idx) = u16::try_from(i) {
                     exec_shndxs.push(idx);
                 }
-                sections.push(TextSection {
+                sh_exec_sections.push(TextSection {
                     vaddr: sh_addr,
                     bytes: bytes[sh_offset..end].to_vec(),
                 });
@@ -439,14 +537,17 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
                 }
             }
         }
-        if sections.is_empty() {
-            return Err("ELF64 binary has no executable (.text) sections".into());
+    }
+    let sections = if e_phnum > 0 {
+        if pt_exec_sections.is_empty() {
+            return Err("ELF64 binary has no executable PT_LOAD segments".into());
         }
-    } else if !pt_exec_sections.is_empty() {
-        sections = pt_exec_sections;
+        pt_exec_sections
+    } else if !sh_exec_sections.is_empty() {
+        sh_exec_sections
     } else {
         return Err("ELF64 binary has no section header table or executable PT_LOAD segments".into());
-    }
+    };
 
     let (entry_point, entry_violation) = if e_entry != 0 {
         let viol = if e_entry % 4 != 0 || !addr_in_sections(&sections, e_entry) {
@@ -467,6 +568,7 @@ fn parse_elf64(bytes: &[u8]) -> Result<ParsedBinary, String> {
         image_base,
         sections,
         ro_segments,
+        writable_ranges,
         symbols,
         wx_violations,
         entry_point,

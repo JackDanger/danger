@@ -221,8 +221,7 @@ compiled whole by exactly one backend, std included. So the LLVM path does not r
   pointer.
 - **Unit and zero-sized values** are dropped from signatures.
 
-Every function is `nounwind`, since a Rattle panic aborts and nothing unwinds. That matches rustc
-with `panic=abort`.
+Every function is `nounwind` under the default `--panic abort` (matching rustc with `panic=abort`). Under `--panic unwind`, `mir-llvm` emits `invoke`/landing-pad unwind tables with `libunwind`, matching Rattle's native `--panic unwind` support ([unwinding.md](unwinding.md)).
 
 #### Reference conversions
 

@@ -121,13 +121,94 @@ if [[ $backend == llvm && -z $check ]]; then
   [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Run scripts/build-toolchain.sh or set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
 panic_options=()
+unwind_tmp_dir=
 if [ -n "$unwinds" ]; then
   panic_options=(--panic unwind)
   emit_options+=(--unwind)
-  unwind_source=$output.unwind.${source_file##*.}
-  if ! grep -q '^#!\[panic(unwind)\]' "$source_file"; then
-    { printf '#![panic(unwind)] '; cat "$source_file"; } > "$unwind_source"
+  ext=rs
+  case "$source_file" in
+    *.rt) ext=rt ;;
+    *.rs) ext=rs ;;
+  esac
+  unwind_tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/danger-unwind.XXXXXX")
+  trap 'if [[ -n ${unwind_tmp_dir:-} && -d $unwind_tmp_dir ]]; then find "$unwind_tmp_dir" -depth -delete; fi' EXIT
+  unwind_source="$unwind_tmp_dir/source.$ext"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I - "$source_file" "$unwind_source" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+raw = open(src, "rb").read()
+bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+text = raw[len(bom):].decode("utf-8", errors="surrogateescape")
+n = len(text)
+i = 0
+shebang_end = 0
+if text.startswith("#!") and not text.startswith("#!["):
+    nl = text.find("\n")
+    shebang_end = n if nl == -1 else nl + 1
+    i = shebang_end
+found = False
+while i < n:
+    if text[i].isspace():
+        i += 1
+    elif text.startswith("//", i):
+        nl = text.find("\n", i)
+        i = n if nl == -1 else nl + 1
+    elif text.startswith("/*", i):
+        i += 2
+        depth = 1
+        while i < n and depth > 0:
+            if text.startswith("/*", i):
+                i += 2
+                depth += 1
+            elif text.startswith("*/", i):
+                i += 2
+                depth -= 1
+            else:
+                i += 1
+    elif text.startswith("#![", i):
+        j = i + 3
+        while j < n and text[j].isspace():
+            j += 1
+        if text.startswith("panic", j):
+            k = j + 5
+            while k < n and text[k].isspace():
+                k += 1
+            if k < n and text[k] == "(":
+                k += 1
+                while k < n and text[k].isspace():
+                    k += 1
+                if text.startswith("unwind", k):
+                    k += 6
+                    while k < n and text[k].isspace():
+                        k += 1
+                    if k < n and text[k] == ")":
+                        k += 1
+                        while k < n and text[k].isspace():
+                            k += 1
+                        if k < n and text[k] == "]":
+                            found = True
+                            break
+        close = text.find("]", i + 3)
+        if close == -1:
+            break
+        i = close + 1
+    else:
+        break
+if found:
+    out = raw
+elif shebang_end:
+    out = bom + (text[:shebang_end] + "#![panic(unwind)] " + text[shebang_end:]).encode("utf-8", errors="surrogateescape")
+else:
+    out = bom + ("#![panic(unwind)] " + text).encode("utf-8", errors="surrogateescape")
+open(dst, "wb").write(out)
+PY
     source_file=$unwind_source
+  else
+    if ! grep -q '^#!\[panic(unwind)\]' "$source_file"; then
+      { printf '#![panic(unwind)] '; cat "$source_file"; } > "$unwind_source"
+      source_file=$unwind_source
+    fi
   fi
 fi
 helper=$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh

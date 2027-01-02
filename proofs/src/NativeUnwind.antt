@@ -104,6 +104,42 @@ lookup_append_hit_left (r ∷ rs) rest k e hit = by_eq (eqb r.key k) refl (λ ne
     by_eq true eq _ = grind (eq, hit)
     by_eq false ne ih = ih ne
 
+pub data TableTree : Type 0 where
+  leaf : TableTree
+  node : TableTree → TableRow → TableTree → TableTree
+
+abbrev pub flatten : TableTree → List TableRow
+flatten leaf = []
+flatten (node left mid right) = flatten left ++ (mid ∷ flatten right)
+
+abbrev pub tree_lookup : TableTree → ℕ → Option Entry
+tree_lookup leaf k = none
+tree_lookup (node left mid right) k =
+    cond (ltb k mid.key) (tree_lookup left k)
+      (cond (eqb k mid.key) (some mid.entry) (tree_lookup right k))
+
+pub sorted_append_left : (xs ys : List TableRow) →
+    is_sorted (xs ++ ys) ≡ true → is_sorted xs ≡ true
+sorted_append_left [] ys sorted = refl
+sorted_append_left (x ∷ xs) ys sorted =
+    let top = both_of_and (strictly_above x.key (xs ++ ys)) (is_sorted (xs ++ ys)) sorted in
+    let left_above = above_append_left x.key xs ys top.0 in
+    let left_sorted = sorted_append_left xs ys top.1 in
+    rw (left_above, left_sorted) refl
+  where
+    above_append_left : (a : ℕ) (xs ys : List TableRow) →
+        strictly_above a (xs ++ ys) ≡ true → strictly_above a xs ≡ true
+    above_append_left a [] ys h = refl
+    above_append_left a (z ∷ zs) ys h =
+        let p = both_of_and (ltb a z.key) (strictly_above a (zs ++ ys)) h in
+        rw (p.0, above_append_left a zs ys p.1) refl
+
+pub sorted_append_right : (xs ys : List TableRow) →
+    is_sorted (xs ++ ys) ≡ true → is_sorted ys ≡ true
+sorted_append_right [] ys sorted = sorted
+sorted_append_right (x ∷ xs) ys sorted =
+    sorted_append_right xs ys (both_of_and (strictly_above x.key (xs ++ ys)) (is_sorted (xs ++ ys)) sorted).1
+
 pub sorted_split_lookup_agrees : (left : List TableRow) (mid : TableRow) (right : List TableRow) (k : ℕ) →
     is_sorted (left ++ (mid ∷ right)) ≡ true →
     split_lookup left mid right k ≡ linear_lookup (left ++ (mid ∷ right)) k
@@ -139,6 +175,21 @@ sorted_split_lookup_agrees left mid right k sorted =
         by_eq false ne sk =
             let ne_sym : eqb mid.key k ≡ false = grind (ne) in
             sym (sk ∙ (grind (ne_sym)))
+
+pub sorted_tree_lookup_agrees : (t : TableTree) (k : ℕ) →
+    is_sorted (flatten t) ≡ true →
+    tree_lookup t k ≡ linear_lookup (flatten t) k
+sorted_tree_lookup_agrees leaf k sorted = refl
+sorted_tree_lookup_agrees (node left mid right) k sorted =
+    let left_sorted = sorted_append_left (flatten left) (mid ∷ flatten right) sorted in
+    let tail_sorted = sorted_append_right (flatten left) (mid ∷ flatten right) sorted in
+    let right_sorted = (both_of_and (strictly_above mid.key (flatten right)) (is_sorted (flatten right)) tail_sorted).1 in
+    let ih_left = sorted_tree_lookup_agrees left k left_sorted in
+    let ih_right = sorted_tree_lookup_agrees right k right_sorted in
+    let split_eq = sorted_split_lookup_agrees (flatten left) mid (flatten right) k sorted in
+    ap (λ l. cond (ltb k mid.key) l (cond (eqb k mid.key) (some mid.entry) (tree_lookup right k))) ih_left
+      ∙ ap (λ r. cond (ltb k mid.key) (linear_lookup (flatten left) k) (cond (eqb k mid.key) (some mid.entry) r)) ih_right
+      ∙ split_eq
 
 abbrev pub as_listing : Option Entry → Listing
 as_listing none = unlisted
@@ -354,6 +405,50 @@ pub missing_nonbarrier_site_fails_closed :
        ∷ record { pc = 8192; frame = record { mode = unwind_flavor; site = catching; holds_linear = false } } ∷ []))
       ≡ false
 missing_nonbarrier_site_fails_closed = refl
+
+pub two_phase_search_false_aborts : (tbl : List TableRow) (stack : List NativeFrame) →
+    native_search tbl stack ≡ false → native_tables tbl stack ≡ aborted
+two_phase_search_false_aborts tbl stack miss = grind (miss)
+
+pub two_phase_cleanup_consistent : (tbl : List TableRow) (stack : List NativeFrame)
+    (ran : List ℕ) (popped : List Frame) →
+    table_covers_stack tbl stack ≡ true →
+    native_search tbl stack ≡ true →
+    is_caught (native_cleanup tbl stack ran popped) ≡ true
+two_phase_cleanup_consistent tbl [] ran popped cov hit = absurd (false≢true hit)
+two_phase_cleanup_consistent tbl (nf ∷ rest) ran popped cov hit =
+    let parts = both_of_and (table_covers_frame tbl nf) (table_covers_stack tbl rest) cov in
+    let step_eq = found_in_covered (linear_lookup tbl nf.pc) nf.frame.mode nf.frame.site (native_search tbl rest) parts.0 in
+    let stops_hit : stops nf.frame.mode nf.frame.site (native_search tbl rest) ≡ true = sym step_eq ∙ hit in
+    let pad_eq = pad_covered (linear_lookup tbl nf.pc) nf (native_frames rest) ran popped
+          (λ more gone. native_cleanup tbl rest more gone)
+          (λ more gone. native_cleanup tbl rest more gone)
+          parts.0 (λ _ _ . refl) in
+    ap is_caught pad_eq
+      ∙ by_site nf.frame.mode nf.frame.site stops_hit parts.1
+          (λ more gone cov_r sh. two_phase_cleanup_consistent tbl rest more gone cov_r sh)
+  where
+    by_site : (m : Mode) (s : Site) →
+        stops m s (native_search tbl rest) ≡ true →
+        table_covers_stack tbl rest ≡ true →
+        ((more : List ℕ) (gone : List Frame) → table_covers_stack tbl rest ≡ true → native_search tbl rest ≡ true → is_caught (native_cleanup tbl rest more gone) ≡ true) →
+        is_caught (match_pad (entry_at m s) nf.frame (native_frames rest) ran popped
+          (λ more gone. native_cleanup tbl rest more gone)) ≡ true
+    by_site abort_flavor s sh cov_r _ = absurd (false≢true sh)
+    by_site unwind_flavor barrier sh cov_r _ = absurd (false≢true sh)
+    by_site unwind_flavor catching sh cov_r _ = refl
+    by_site unwind_flavor unchecked sh cov_r ih = ih ran (popped ++ (nf.frame ∷ [])) cov_r sh
+    by_site unwind_flavor (checked t) sh cov_r ih = ih (ran ++ t) (popped ++ (nf.frame ∷ [])) cov_r sh
+
+pub two_phase_consistent : (tbl : List TableRow) (stack : List NativeFrame) →
+    table_covers_stack tbl stack ≡ true →
+    is_caught (native_tables tbl stack) ≡ native_search tbl stack
+two_phase_consistent tbl stack cov = by_found (native_search tbl stack) refl
+  where
+    by_found : (b : Bool) → native_search tbl stack ≡ b →
+        is_caught (when_found b (native_cleanup tbl stack [] [])) ≡ b
+    by_found false eq = refl
+    by_found true eq = two_phase_cleanup_consistent tbl stack [] [] cov eq
 
 -- 2. Per-backend frame-step soundness (x86-64 all 4 layouts + ARM64).
 
@@ -693,14 +788,14 @@ idle_pool = record {
 abbrev pub put_slot : ℕ → Option ℕ → (ℕ → Option ℕ) → ℕ → Option ℕ
 put_slot idx val slots = λ j. cond (eqb j idx) val (slots j)
 
+abbrev pub pick_slot : ℕ → Option ℕ → Option ℕ → Option ℕ
+pick_slot i none rest = some i
+pick_slot i (some _) rest = rest
+
 abbrev pub find_free_slot : (ℕ → Option ℕ) → ℕ → ℕ → Option ℕ
 find_free_slot slots i zero = none
 find_free_slot slots i (suc fuel) =
-    pick_slot (slots i) (find_free_slot slots (suc i) fuel)
-  where
-    pick_slot : Option ℕ → Option ℕ → Option ℕ
-    pick_slot none rest = some i
-    pick_slot (some _) rest = rest
+    pick_slot i (slots i) (find_free_slot slots (suc i) fuel)
 
 abbrev pub pool_raise : ℕ → PoolState → Option PoolState
 pool_raise payload st =
@@ -829,25 +924,127 @@ pub pool_overflow_fails_closed : (p : ℕ) (st : PoolState) →
     st.depth ≡ 8 → pool_raise p st ≡ none
 pool_overflow_fails_closed p st full = grind (full)
 
+abbrev pub slot_used : Option ℕ → Bool
+slot_used none = false
+slot_used (some _) = true
+
+abbrev pub all_used : (ℕ → Option ℕ) → ℕ → ℕ → Bool
+all_used slots i zero = true
+all_used slots i (suc fuel) = slot_used (slots i) && all_used slots (suc i) fuel
+
+pub find_free_slot_none_when_all_used : (slots : ℕ → Option ℕ) (i fuel : ℕ) →
+    all_used slots i fuel ≡ true → find_free_slot slots i fuel ≡ none
+find_free_slot_none_when_all_used slots i zero h = refl
+find_free_slot_none_when_all_used slots i (suc fuel) h =
+    let p = both_of_and (slot_used (slots i)) (all_used slots (suc i) fuel) h in
+    by_slot (slots i) p.0 (find_free_slot_none_when_all_used slots (suc i) fuel p.1)
+  where
+    by_slot : (o : Option ℕ) → slot_used o ≡ true → find_free_slot slots (suc i) fuel ≡ none →
+        pick_slot i o (find_free_slot slots (suc i) fuel) ≡ none
+    by_slot none bad _ = absurd (false≢true bad)
+    by_slot (some _) _ rest = rest
+
+pub pool_all_slots_used_fails_closed : (p : ℕ) (st : PoolState) →
+    all_used st.slots 0 8 ≡ true → pool_raise p st ≡ none
+pool_all_slots_used_fails_closed p st full =
+    let no_slot = find_free_slot_none_when_all_used st.slots 0 8 full in
+    grind (no_slot)
+
+pub pool_depth7_with_caught_slot_full_fails_closed : (p idx : ℕ) (st : PoolState) →
+    st.depth ≡ 7 → st.caught_slot ≡ some idx → all_used st.slots 0 8 ≡ true →
+    pool_raise p st ≡ none
+pool_depth7_with_caught_slot_full_fails_closed p idx st _ _ full =
+    pool_all_slots_used_fails_closed p st full
+
+abbrev pub is_valid_pool : PoolState → Type 0
+is_valid_pool st =
+    (st.panics ≡ st.depth) ×
+    (ltb st.depth 9 ≡ true) ×
+    (ltb st.global_panics st.panics ≡ false)
+
+pub idle_pool_valid : is_valid_pool idle_pool
+idle_pool_valid = (refl, refl, refl)
+
+pub pool_raise_preserves_valid : (p : ℕ) (st st' : PoolState) →
+    is_valid_pool st → pool_raise p st ≡ some st' → is_valid_pool st'
+pool_raise_preserves_valid p st st' valid raised = by_lt (ltb st.depth 8) refl
+  where
+    by_lt : (lt : Bool) → ltb st.depth 8 ≡ lt → is_valid_pool st'
+    by_lt false nlt = absurd (false≢true (grind (nlt, raised)))
+    by_lt true lt = by_free (find_free_slot st.slots 0 8) refl
+      where
+        by_free : (opt : Option ℕ) → find_free_slot st.slots 0 8 ≡ opt → is_valid_pool st'
+        by_free none nf = absurd (false≢true (grind (lt, nf, raised)))
+        by_free (some idx) found =
+            let next : PoolState = record {
+                depth = suc st.depth;
+                panics = suc st.panics;
+                global_panics = suc st.global_panics;
+                caught_slot = st.caught_slot;
+                active_stack = idx ∷ st.active_stack;
+                slots = put_slot idx (some p) st.slots } in
+            let eq : next ≡ st' = some-injective next st' (grind (lt, found, raised)) in
+            let hp : st'.panics ≡ suc st.panics = sym (ap (λ s. s.panics) eq) in
+            let hd : st'.depth ≡ suc st.depth = sym (ap (λ s. s.depth) eq) in
+            let hg : st'.global_panics ≡ suc st.global_panics = sym (ap (λ s. s.global_panics) eq) in
+            (hp ∙ ap suc valid.0 ∙ sym hd,
+             grind (lt, hd),
+             grind (valid.2, hp, hg))
+
+pub pool_catch_preserves_valid : (st st' : PoolState) →
+    is_valid_pool st → pool_catch st ≡ some st' → is_valid_pool st'
+pool_catch_preserves_valid record { depth = d; panics = p; global_panics = g; caught_slot = none; active_stack = idx ∷ rest; slots = s } st' valid caught_eq =
+    let eq = some-injective _ st' caught_eq in
+    let hp : st'.panics ≡ p - 1 = sym (ap (λ x. x.panics) eq) in
+    let hd : st'.depth ≡ d - 1 = sym (ap (λ x. x.depth) eq) in
+    let hg : st'.global_panics ≡ g - 1 = sym (ap (λ x. x.global_panics) eq) in
+    (hp ∙ ap (λ n. n - 1) valid.0 ∙ sym hd,
+     grind (valid.1, hd),
+     grind (valid.2, hp, hg))
+pool_catch_preserves_valid record { depth = _; panics = _; global_panics = _; caught_slot = none; active_stack = []; slots = _ } st' valid caught_eq =
+    absurd (false≢true (grind (caught_eq)))
+pool_catch_preserves_valid record { depth = _; panics = _; global_panics = _; caught_slot = some _; active_stack = _; slots = _ } st' valid caught_eq =
+    absurd (false≢true (grind (caught_eq)))
+
+pub pool_caught_preserves_valid : (p : ℕ) (st st' : PoolState) →
+    is_valid_pool st → pool_caught st ≡ some (p, st') → is_valid_pool st'
+pool_caught_preserves_valid p record { depth = d; panics = pn; global_panics = g; caught_slot = some idx; active_stack = stk; slots = s } st' valid got =
+    by_slot (s idx) refl
+  where
+    by_slot : (o : Option ℕ) → s idx ≡ o → is_valid_pool st'
+    by_slot none empty = absurd (false≢true (grind (empty, got)))
+    by_slot (some val) filled =
+        let next : PoolState = record { depth = d; panics = pn; global_panics = g; caught_slot = none; active_stack = stk; slots = put_slot idx none s } in
+        let eq : (val, next) ≡ (p, st') = some-injective {A = ℕ × PoolState} (val, next) (p, st') (grind (filled, got)) in
+        let hs : st' ≡ next = sym (ap (λ pair. pair.1) eq) in
+        let hp : st'.panics ≡ pn = ap (λ x. x.panics) hs in
+        let hd : st'.depth ≡ d = ap (λ x. x.depth) hs in
+        let hg : st'.global_panics ≡ g = ap (λ x. x.global_panics) hs in
+        (hp ∙ valid.0 ∙ sym hd,
+         grind (valid.1, hd),
+         grind (valid.2, hp, hg))
+pool_caught_preserves_valid p record { depth = _; panics = _; global_panics = _; caught_slot = none; active_stack = _; slots = _ } st' valid got =
+    absurd (false≢true (grind (got)))
+
 abbrev pub no_catch_above : List Frame → Bool
 no_catch_above [] = true
+no_catch_above (record { mode = abort_flavor; site = _; holds_linear = _ } ∷ rest) = no_catch_above rest
+no_catch_above (record { mode = unwind_flavor; site = barrier; holds_linear = _ } ∷ rest) = no_catch_above rest
 no_catch_above (record { mode = unwind_flavor; site = unchecked; holds_linear = _ } ∷ rest) = no_catch_above rest
 no_catch_above (record { mode = unwind_flavor; site = checked _; holds_linear = _ } ∷ rest) = no_catch_above rest
-no_catch_above _ = false
+no_catch_above (record { mode = unwind_flavor; site = catching; holds_linear = _ } ∷ _) = false
 
 pub preserving_barrier_search : (above : List Frame) (b : Frame) (below : List Frame) →
     no_catch_above above ≡ true →
     stops b.mode b.site (search below) ≡ false →
     search (above ++ (b ∷ below)) ≡ false
 preserving_barrier_search [] b below clear stop_b = stop_b
+preserving_barrier_search (record { mode = abort_flavor; site = _; holds_linear = _ } ∷ rest) b below clear stop_b = refl
+preserving_barrier_search (record { mode = unwind_flavor; site = barrier; holds_linear = _ } ∷ rest) b below clear stop_b = refl
 preserving_barrier_search (record { mode = unwind_flavor; site = unchecked; holds_linear = l } ∷ rest) b below clear stop_b =
     preserving_barrier_search rest b below clear stop_b
 preserving_barrier_search (record { mode = unwind_flavor; site = checked t; holds_linear = l } ∷ rest) b below clear stop_b =
     preserving_barrier_search rest b below clear stop_b
-preserving_barrier_search (record { mode = abort_flavor; site = _; holds_linear = _ } ∷ rest) b below clear stop_b =
-    absurd (false≢true clear)
-preserving_barrier_search (record { mode = unwind_flavor; site = barrier; holds_linear = _ } ∷ rest) b below clear stop_b =
-    absurd (false≢true clear)
 preserving_barrier_search (record { mode = unwind_flavor; site = catching; holds_linear = _ } ∷ rest) b below clear stop_b =
     absurd (false≢true clear)
 
@@ -900,18 +1097,26 @@ pub no_raise_verdicts_agree : (p : List Step) (m : Machine) →
 no_raise_verdicts_agree = without_a_raise_the_meanings_agree
 
 pub strict_verdict_preserves_safety_on_caught_panic :
-    (ps : List UFrame) (h0 : Heap) (stack : List Frame) (ran : List ℕ) (popped rest : List Frame) →
+    (pol : Policy) (tbl : List TableRow) (nstack : List NativeFrame)
+    (ps : List UFrame) (h0 : Heap) (ran : List ℕ) (popped rest : List Frame) →
+    policy_allows_unsafe_unwind pol ≡ false →
+    table_covers_stack tbl nstack ≡ true →
     Frames ps h0 →
-    all_keep_the_rule stack ≡ true →
-    reference stack ≡ caught ran popped rest →
+    all_keep_the_rule (native_frames nstack) ≡ true →
+    native_tables tbl nstack ≡ caught ran popped rest →
+    (native_tables tbl nstack ≡ reference (native_frames nstack)) ×
+    (is_caught (native_tables tbl nstack) ≡ native_search tbl nstack) ×
     ((unwind_tails ps (call_heap ps h0)).1 ≡ true) ×
     ((j : ℕ) → outer_footprint ps j ≡ true → (unwind_tails ps (call_heap ps h0)).0 j ≡ true) ×
     ((j : ℕ) → owns_any ps j ≡ false → (unwind_tails ps (call_heap ps h0)).0 j ≡ h0 j) ×
     (none_linear popped ≡ true)
-strict_verdict_preserves_safety_on_caught_panic ps h0 stack ran popped rest frames kept ended =
+strict_verdict_preserves_safety_on_caught_panic pol tbl nstack ps h0 ran popped rest _ cov frames kept ended =
+    let agrees = native_table_agrees_with_reference tbl nstack cov in
+    let ref_ended = sym agrees ∙ ended in
+    let consistent = two_phase_consistent tbl nstack cov in
     let sound = unwinds_goal_is_sound ps h0 frames in
-    let no_lin = a_linear_value_is_never_popped stack ran popped rest kept ended in
-    (sound.0, sound.1, sound.2, no_lin)
+    let no_lin = a_linear_value_is_never_popped (native_frames nstack) ran popped rest kept ref_ended in
+    (agrees, consistent, sound.0, sound.1, sound.2, no_lin)
 
 pub unwind_as_rust_breaks_verdict_soundness :
     (policy_allows_unsafe_unwind unwind_as_rust ≡ true) ×

@@ -119,8 +119,16 @@ if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
   require_sources
   toolchain=$(compute_toolchain_key)
   rattle_lib=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode-${backend}-${target:-x86_64}
-  if [[ -n ${unwinds:-} ]]; then rattle_lib=$rattle_lib-unwind; fi
-  if [[ ! -s $rattle_lib/std/std.rts ]]; then
+  if [[ -n ${unwinds:-} ]]; then
+    rattle_lib=$rattle_lib-unwind
+    if [[ -n ${unwinds_all:-} ]]; then rattle_lib=$rattle_lib-all; fi
+  fi
+  if [[ ${target:-x86_64} == aarch64 ]]; then
+    rattle_lib_ready=$rattle_lib/std/std.rtb
+  else
+    rattle_lib_ready=$rattle_lib/std/std.rts
+  fi
+  if [[ ! -s $rattle_lib_ready ]]; then
     mkdir -p "$(dirname -- "$rattle_lib")"
     (
       tmp=$(mktemp -d "$rattle_lib.XXXXXX")
@@ -133,18 +141,29 @@ if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
         if [[ -n ${unwinds:-} ]]; then flags+=(--panic unwind); fi
         [[ $build_mode != release ]] || flags+=(--no-debug-assertions "$c")
         exports=()
+        dep_bodies=()
         for b in $(deps_of "$c"); do
           flags+=(--interface "$tmp/$b/$b.rti" --codegen-interface "$tmp/$b/$b.rtc")
           exports+=("$tmp/$b/$b.rtg")
+          dep_bodies+=("$tmp/$b/$b.rtb")
         done
         lib_root="$sources/library/$c/src/lib.rt"
         "$rattle" interface "${flags[@]}" --output "$tmp/$c/$c.rti" --codegen-output "$tmp/$c/$c.rtc" "$lib_root"
         "$rattle" bodies "${flags[@]}" --output "$tmp/$c/$c.rtb" "$lib_root"
-        "$rattle" export "${flags[@]}" --output "$tmp/$c/$c.rtg" "$tmp/$c/$c.rtb"
-        if [[ -n ${unwinds:-} && -f $tmp/$c/$c.rtb.unwind && ! -f $tmp/$c/$c.rtg.unwind ]]; then
-          cp -- "$tmp/$c/$c.rtb.unwind" "$tmp/$c/$c.rtg.unwind"
+        if [[ ${target:-x86_64} != aarch64 ]]; then
+          "$rattle" export "${flags[@]}" --output "$tmp/$c/$c.rtg" "$tmp/$c/$c.rtb"
+          if [[ -n ${unwinds:-} && -f $tmp/$c/$c.rtb.unwind && ! -f $tmp/$c/$c.rtg.unwind ]]; then
+            cp -- "$tmp/$c/$c.rtb.unwind" "$tmp/$c/$c.rtg.unwind"
+          fi
+          obj_unwind=()
+          if [[ -n ${unwinds_all:-} ]]; then obj_unwind=(--unwind-as-rust); fi
+          if [[ ${backend:-} == rattle-o3 ]]; then
+            obj_deps=(${dep_bodies[@]+"${dep_bodies[@]}"})
+          else
+            obj_deps=(${exports[@]+"${exports[@]}"})
+          fi
+          "$rattle" object ${opt_flags[@]+"${opt_flags[@]}"} ${obj_unwind[@]+"${obj_unwind[@]}"} "${flags[@]}" --output "$tmp/$c/$c.rts" "$tmp/$c/$c.rtb" ${obj_deps[@]+"${obj_deps[@]}"}
         fi
-        "$rattle" object ${opt_flags[@]+"${opt_flags[@]}"} "${flags[@]}" --output "$tmp/$c/$c.rts" "$tmp/$c/$c.rtb" ${exports[@]+"${exports[@]}"}
       done
       if mv -T "$tmp" "$rattle_lib" 2>/dev/null; then
         :
@@ -159,7 +178,7 @@ if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
         fi
         rmdir "$lock" 2>/dev/null || true
       fi
-      [[ -s $rattle_lib/std/std.rts ]]
+      [[ -s $rattle_lib_ready ]]
     )
   fi
   for crate in "${crates[@]}"; do

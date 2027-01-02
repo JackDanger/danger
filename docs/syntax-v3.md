@@ -629,7 +629,7 @@ certain part of v3: see [risk 2](#risks-and-open-questions).
 ### The pipeline
 
 ```
-.dg ─ parse ─ resolve ─ typeck ─ lower ─ MIR⁺ ─ borrowck ─┬─ strengthen ─ Rattle dev / O3 (x86-64)
+.dg ─ parse ─ resolve ─ typeck ─ lower ─ MIR⁺ ─ borrowck ─┬─ strengthen ─ Rattle dev / O3 (x86-64 / ARM64)
                                                           ├─ LLVM backend (any target)
                                                           └─ explorer (danger check)
 ```
@@ -637,8 +637,8 @@ certain part of v3: see [risk 2](#risks-and-open-questions).
 - **MIR⁺ is Rattle's MIR with one addition:** a `relaxed` ordering on atomic accesses, defined in
   `logic/semantics/machine/History.antt` beside acquire and release.
 - **`strengthen` is a MIR-to-MIR pass outside `compiler/backend`.** It rewrites `relaxed` to
-  acquire or release. Rattle's backends then see only the MIR they already prove, and stay
-  byte-identical to upstream.
+  acquire or release. Rattle's backends then see only the MIR they already prove, keeping backend
+  diffs minimal and gated off on default builds.
 - **The LLVM backend is a new crate beside Rattle's.** It reads the same borrow-checked MIR⁺ and
   writes LLVM bitcode, which `opt`, `llc` and `lld` turn into a binary as external tools. The
   compiler stays a Rattle program with no foreign code linked in.

@@ -1501,30 +1501,63 @@ fn build_macho64_with_rodata(rodata: &[u8], text_words: &[u32]) -> Vec<u8> {
     buf
 }
 
+fn encode_b(byte_offset: i32) -> u32 {
+    assert_eq!(byte_offset % 4, 0);
+    let imm26 = ((byte_offset >> 2) as u32) & 0x03FF_FFFF;
+    0x1400_0000 | imm26
+}
+
+fn encode_cbz_x0(byte_offset: i32) -> u32 {
+    assert_eq!(byte_offset % 4, 0);
+    let imm19 = ((byte_offset >> 2) as u32) & 0x7_FFFF;
+    0xB400_0000 | (imm19 << 5)
+}
+
+fn encode_beq(byte_offset: i32) -> u32 {
+    assert_eq!(byte_offset % 4, 0);
+    let imm19 = ((byte_offset >> 2) as u32) & 0x7_FFFF;
+    0x5400_0000 | (imm19 << 5)
+}
+
 fn rattle_unwind_text(table_off: u32) -> Vec<u32> {
     let lo = table_off & 0xFFFF;
     let hi = (table_off >> 16) & 0xFFFF;
     let mut words = vec![
-        // lookup at word 0
+        // lookup at word 0..24
         0xD340_7C00, // uxtw x0, w0
         0xD280_0009 | (lo << 5),
         0xF2A0_0009 | (hi << 5),
         0x8B09_0369, // add x9, x27, x9
         0xB940_012A, // ldr w10, [x9]
         0x9100_4129, // add x9, x9, #16
-        INSN_RET,
-        // phase2 at word 7
-        0xAA00_03F3, // mov x19, x0
-        0xF940_0260, // ldr x0, [x19]
-        0xCB1B_0000, // sub x0, x0, x27
-        encode_bl(-40), // bl word 0
-        0xB400_02A0, // cbz x0, abort
-        0xAA00_03F4, // mov x20, x0
-        0xB940_0A89, // ldr w9, [x20, #8]
-        0xD350_5D29, // ubfx x9, x9, #16, #8
     ];
-    words.extend_from_slice(&PHASE2_TAKE_PAD);
+    words.extend_from_slice(&LOOKUP_TAIL);
+    // stub step at word 25
     words.push(INSN_RET);
+    // phase2 prelude at word 26, loop_top at word 27, take_pad at word 45, abort at word 61
+    words.extend_from_slice(&[
+        0xAA00_03F3, // 26: mov x19, x0
+        0xF940_0260, // 27: ldr x0, [x19]
+        0xCB1B_0000, // 28: sub x0, x0, x27
+        encode_bl(-29 * 4), // 29: bl word 0
+        encode_cbz_x0((61 - 30) * 4), // 30: cbz x0, abort
+        0xAA00_03F4, // 31: mov x20, x0
+        0xB940_0A89, // 32: ldr w9, [x20, #8]
+        0xD350_5D29, // 33: ubfx x9, x9, #16, #8
+        0xF100_053F, // 34: cmp x9, #1
+        encode_beq((45 - 35) * 4), // 35: b.eq take_pad
+        0xF100_093F, // 36: cmp x9, #2
+        encode_beq((45 - 37) * 4), // 37: b.eq take_pad
+        0xF100_0D3F, // 38: cmp x9, #3
+        encode_beq((45 - 39) * 4), // 39: b.eq take_pad
+        0xAA13_03E0, // 40: mov x0, x19
+        0xAA14_03E1, // 41: mov x1, x20
+        encode_bl((25 - 42) * 4), // 42: bl step
+        encode_cbz_x0((61 - 43) * 4), // 43: cbz x0, abort
+        encode_b((27 - 44) * 4), // 44: b loop_top
+    ]);
+    words.extend_from_slice(&PHASE2_TAKE_PAD);
+    words.push(INSN_RET); // 61: abort
     words
 }
 
@@ -1649,4 +1682,119 @@ fn rejects_tampered_rattle_unwind_phase2_tables_and_wx_sectionless_elf64() {
     )
     .unwrap_err();
     assert!(err.contains("W^X violation"), "{err}");
+
+    // action == 5 rejected
+    let act5 = encode_unwind_table(&[(0x10004, 0x1001C, 5u32 << 16, 0)]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&act5, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("frame_meta"), "{err}");
+
+    // action == 4 with non-zero pad_off rejected
+    let act4_pad = encode_unwind_table(&[(0x10004, 0x1001C, 4u32 << 16, 0)]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&act4_pad, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("must have pad_off == 0"), "{err}");
+
+    // pad_off pointing inside emit_phase2 rejected
+    let pad_in_p2 = encode_unwind_table(&[(0x10004, 0x10070, 1u32 << 16, 0)]);
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&pad_in_p2, 0x4, &good_words, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("inside emit_phase2"), "{err}");
+
+    // Corrupted emit_lookup tail rejected
+    let mut bad_lookup = good_words.clone();
+    bad_lookup[10] = INSN_NOP;
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&good_table, 0x4, &bad_lookup, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("diverges from expected binary search"), "{err}");
+
+    // Tampered emit_phase2 dispatch rejected
+    let mut bad_dispatch = good_words.clone();
+    bad_dispatch[34] = INSN_NOP;
+    let err = validate_binary_bytes(
+        &build_sectionless_elf64_with_rodata(&good_table, 0x4, &bad_dispatch, PF_X | 0x4),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("action dispatch"), "{err}");
+}
+
+#[test]
+fn hardens_switch_dataflow_long_jump_and_elf_phdr_overlaps() {
+    let contract = OrderingContract::verified_default();
+
+    // Unrelated adr x1 + add x0, x2, #16 must NOT authorize br x0
+    let spoofed_switch = [INSN_ADRP_X16, INSN_ADD_IMM, INSN_BR_X0, INSN_RET];
+    let err = validate_binary_bytes(
+        &build_synthetic_elf64(&spoofed_switch, &[("spoof", 0x1000, 16)]),
+        &contract,
+    )
+    .unwrap_err();
+    assert!(err.contains("unverified indirect branch `br x0`"), "{err}");
+
+    // Valid Rattle long jump: movz x16, #lo; movk x16, #hi, lsl #16; add x16, x27, x16; br x16
+    let long_ok = [
+        0xD280_0010 | (0x0010 << 5), // off = 0x10 -> 0x1000 + 0x10 = 0x1010
+        0xF2A0_0010,
+        0x8B10_0370,
+        INSN_BR_X16,
+        INSN_RET,
+    ];
+    let elf_long = build_synthetic_elf64(&long_ok, &[("long_fn", 0x1000, 20)]);
+    assert!(validate_binary_bytes(&elf_long, &contract).is_ok());
+
+    // Out-of-bounds Rattle long jump rejected
+    let long_oob = [
+        0xD280_0010 | (0x0400 << 5),
+        0xF2A0_0010,
+        0x8B10_0370,
+        INSN_BR_X16,
+        INSN_RET,
+    ];
+    assert!(validate_binary_bytes(
+        &build_synthetic_elf64(&long_oob, &[("long_bad", 0x1000, 20)]),
+        &contract,
+    )
+    .is_err());
+
+    // ELF64 section-header spoofing: PT_LOAD is PF_W|PF_X while SHF_EXECINSTR hides PF_W
+    let spoof_wx = build_synthetic_elf64_ex(
+        &[INSN_RET],
+        &[("main", 0x1000, 4)],
+        SHF_EXECINSTR,
+        PF_W | PF_X,
+        0x1000,
+    );
+    let err = validate_binary_bytes(&spoof_wx, &contract).unwrap_err();
+    assert!(err.contains("ELF64 W^X violation"), "{err}");
+
+    // ELF64 overlapping writable PT_LOAD covering unwind table rejected
+    let table = encode_unwind_table(&[(0x10004, 0x1001C, 2u32 << 16, 0)]);
+    let words = rattle_unwind_text(0x1000);
+    let mut overlap = build_sectionless_elf64_with_rodata(&table, 0x4, &words, PF_X | 0x4);
+    let e_phoff = 64usize;
+    let ph2_off = e_phoff + 2 * 56;
+    overlap[56..58].copy_from_slice(&3u16.to_le_bytes());
+    let mut ph_w = [0u8; 56];
+    ph_w[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    ph_w[4..8].copy_from_slice(&(PF_W | 0x4).to_le_bytes());
+    ph_w[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    ph_w[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    ph_w[32..40].copy_from_slice(&(table.len() as u64).to_le_bytes());
+    ph_w[40..48].copy_from_slice(&(table.len() as u64).to_le_bytes());
+    overlap[ph2_off..ph2_off + 56].copy_from_slice(&ph_w);
+    let err = validate_binary_bytes(&overlap, &OrderingContract::verified_rattle_arm64()).unwrap_err();
+    assert!(err.contains("writable"), "{err}");
 }

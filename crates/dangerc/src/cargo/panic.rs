@@ -80,7 +80,12 @@ pub(crate) fn has_attribute(text: &str) -> bool {
             return false;
         }
         let end = tokens.partner[at + 2];
-        if end == at + 7 && tokens.is_ident(at + 3, "panic") && tokens.is_ident(at + 5, "unwind") {
+        if end == at + 7
+            && tokens.is_ident(at + 3, "panic")
+            && tokens.kind(at + 4) == Some(Kind::Open(b'('))
+            && tokens.is_ident(at + 5, "unwind")
+            && tokens.kind(at + 6) == Some(Kind::Close(b'('))
+        {
             return true;
         }
         at = end + 1;
@@ -279,6 +284,9 @@ mod tests {
     #[test]
     fn finds_the_attribute_only_where_it_applies() {
         assert!(has_attribute("//! A server.\n#![allow(dead_code)]\n#![panic(unwind)]\nfn main() {}"));
+        assert!(has_attribute("\u{FEFF}//! A server.\n#![panic(unwind)]\nfn main() {}"));
+        assert!(!has_attribute("#![panic[unwind]]\nfn main() {}"));
+        assert!(!has_attribute("#![panic{unwind}]\nfn main() {}"));
         assert!(!has_attribute("fn main() { println!(\"#![panic(unwind)]\"); }"));
         assert!(!has_attribute("// #![panic(unwind)]\nfn main() {}"));
         assert!(!has_attribute("#![panic(abort)]\nfn main() {}"));

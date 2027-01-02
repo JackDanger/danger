@@ -180,7 +180,7 @@ pub(crate) fn build(
     build: &backend::Build<'_>,
     library: bool,
 ) -> Result<ExitCode, String> {
-    build.validate()?;
+    build.validate_for(library)?;
     validate(inv)?;
     if library && build.source.ends_with("src/main.rt") {
         return Err("use --lib with a Rattle project directory or pass src/lib.rt".into());
@@ -220,8 +220,22 @@ pub(crate) fn build(
                     unwinds = true;
                 }
             }
+            if unwinds {
+                super::panic::refuse(
+                    build.backend,
+                    build.verdict,
+                    library,
+                    super::panic::Panics::UnwindMarked,
+                    "#![panic(unwind)]",
+                )?;
+            }
+            let panics = if unwinds {
+                super::panic::Panics::UnwindMarked
+            } else {
+                super::panic::Panics::Abort
+            };
             let (stdlib_key, stdlib_specs) =
-                crate::daemon::ensure_stdlib_built(&tc, build.target, build.release, unwinds)?;
+                crate::daemon::ensure_stdlib_built(&tc, build.target, build.release, panics)?;
             let mut user_specs = Vec::with_capacity(units.len());
             let mut extra_options = Vec::new();
             if unwinds {
@@ -324,6 +338,13 @@ pub(crate) fn build(
         selection: Default::default(),
     };
     let panics = if prepare_unwinds(&prepared) {
+        super::panic::refuse(
+            build.backend,
+            build.verdict,
+            library,
+            super::panic::Panics::UnwindMarked,
+            "#![panic(unwind)]",
+        )?;
         super::panic::Panics::UnwindMarked
     } else {
         super::panic::Panics::Abort

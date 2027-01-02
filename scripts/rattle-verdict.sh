@@ -76,6 +76,7 @@ done
 [ ${#positional[@]} -eq 2 ] || { echo "$usage" >&2; exit 2; }
 if [[ -n $check ]]; then
   [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
+  [[ -z $unwinds ]] || { echo "--panic-unwind is for whole programs, not --lib" >&2; exit 2; }
   [[ -z $crate_dir || -d $crate_dir ]] || { echo "No crate directory at $crate_dir." >&2; exit 2; }
 fi
 [ -z "$llvm" ] || [ -z "$unwinds" ] || { echo "--panic-unwind verdicts are supported on Rattle native backends (omit --llvm, or pass --unproved)" >&2; exit 2; }
@@ -220,7 +221,7 @@ in_kit theorem --crate-name "$name" "${options[@]}" --output "$work/theorem" --t
   "${logic[@]}" "${interfaces[@]}" "${contracts[@]}" "${own[@]}" "${antt_args[@]}" --untracked "$source_file"
 if [[ -n $check ]]; then
   # No link step will check the theorem's MIR and initializers for us.
-  in_kit typing --crate-name "$name" --output "$work/$name.typed" --threads 8 \
+  in_kit typing --crate-name "$name" ${unwinds:+--panic unwind} --output "$work/$name.typed" --threads 8 \
     "${logic[@]}" "${contracts[@]}" "$work/theorem"
   printf 'compiled\n' > "$output"
   echo "danger: checked $name contracts, theorem and MIR typing with kit $(basename "$kit")" >&2
@@ -244,7 +245,8 @@ fi
 proved=$((SECONDS - started))
 if [ -z "$llvm" ]; then
   danger_bin=${DANGER:-$(command -v danger || true)}
-  if [ "$target" = aarch64 ] && [ -n "$danger_bin" ]; then
+  if [ "$target" = aarch64 ]; then
+    [ -n "$danger_bin" ] || { echo "rattle-verdict: AArch64 post-link validation requires danger on PATH (or DANGER set)" >&2; exit 1; }
     if ! val_json=$("$danger_bin" validate-arm64 "$work/verdict" --allow-traps --json); then
       echo "rattle-verdict: AArch64 post-link validation failed for $name" >&2
       printf '%s\n' "$val_json" >&2

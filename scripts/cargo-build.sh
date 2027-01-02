@@ -106,15 +106,89 @@ done < "$dir/crates.tsv"
 [ ${#names[@]} -gt 0 ] || { echo "$dir/crates.tsv lists no crate" >&2; exit 2; }
 program=${names[${#names[@]}-1]}
 mark_unwind_root() {
-  local root=$1 first=
+  local root=$1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I - "$root" <<'PY'
+import sys
+path = sys.argv[1]
+raw = open(path, "rb").read()
+bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+text = raw[len(bom):].decode("utf-8", errors="surrogateescape")
+n = len(text)
+i = 0
+shebang_end = 0
+if text.startswith("#!") and not text.startswith("#!["):
+    nl = text.find("\n")
+    shebang_end = n if nl == -1 else nl + 1
+    i = shebang_end
+found = False
+while i < n:
+    if text[i].isspace():
+        i += 1
+    elif text.startswith("//", i):
+        nl = text.find("\n", i)
+        i = n if nl == -1 else nl + 1
+    elif text.startswith("/*", i):
+        i += 2
+        depth = 1
+        while i < n and depth > 0:
+            if text.startswith("/*", i):
+                i += 2
+                depth += 1
+            elif text.startswith("*/", i):
+                i += 2
+                depth -= 1
+            else:
+                i += 1
+    elif text.startswith("#![", i):
+        j = i + 3
+        while j < n and text[j].isspace():
+            j += 1
+        if text.startswith("panic", j):
+            k = j + 5
+            while k < n and text[k].isspace():
+                k += 1
+            if k < n and text[k] == "(":
+                k += 1
+                while k < n and text[k].isspace():
+                    k += 1
+                if text.startswith("unwind", k):
+                    k += 6
+                    while k < n and text[k].isspace():
+                        k += 1
+                    if k < n and text[k] == ")":
+                        k += 1
+                        while k < n and text[k].isspace():
+                            k += 1
+                        if k < n and text[k] == "]":
+                            found = True
+                            break
+        close = text.find("]", i + 3)
+        if close == -1:
+            break
+        i = close + 1
+    else:
+        break
+if not found:
+    if shebang_end:
+        out = bom + (text[:shebang_end] + "#![panic(unwind)] " + text[shebang_end:]).encode("utf-8", errors="surrogateescape")
+    else:
+        out = bom + ("#![panic(unwind)] " + text).encode("utf-8", errors="surrogateescape")
+    open(path + ".unwind", "wb").write(out)
+PY
+    if [ -f "$root.unwind" ]; then
+      mv -f "$root.unwind" "$root"
+    fi
+    return 0
+  fi
+  local first=
   if LC_ALL=C grep -q '^#!\[panic(unwind)\]' "$root"; then return 0; fi
   IFS= read -r first < "$root" || true
   {
-    printf '#![panic(unwind)] '
     case $first in
-      '#!['*) cat "$root" ;;
-      '#!'*) echo; tail -n +2 "$root" ;;
-      *) cat "$root" ;;
+      '#!['*) printf '#![panic(unwind)] '; cat "$root" ;;
+      '#!'*) printf '%s\n#![panic(unwind)] ' "$first"; tail -n +2 "$root" ;;
+      *) printf '#![panic(unwind)] '; cat "$root" ;;
     esac
   } > "$root.unwind"
   mv -f "$root.unwind" "$root"

@@ -34,6 +34,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
+if [ -n "$unwinds" ] && [ -n "$check" ]; then
+  echo "--panic-unwind verdicts are for whole programs, not --check" >&2
+  exit 2
+fi
 abs_path() {
   local p=$1
   if [ -e "$p" ]; then
@@ -247,7 +251,7 @@ if [ -n "$check" ] || [ "${#trusted_boundary[@]}" -gt 0 ]; then
       if [[ $p == "$name" ]]; then is_proved=1; break; fi
     done
     if [[ -n $is_proved ]]; then
-      in_kit typing --crate-name "$name" --output "$out/$name.typed" --threads 8 \
+      in_kit typing --crate-name "$name" ${unwinds:+--panic unwind} --output "$out/$name.typed" --threads 8 \
         --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
         "${all_contracts[@]}" "$out/$name.theorem" || {
           echo "cargo-verdict: MIR typing or static initialization failed for $name." >&2
@@ -294,6 +298,15 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
     "${level[@]}" ${llvm:+--mir} --no-fallback "${dep_bodies[@]}" "${dep_theorems[@]}"
   proved=$((SECONDS - started))
   if [ -z "$llvm" ]; then
+    if [ "$target" = aarch64 ]; then
+      danger_bin=${DANGER:-$(command -v danger || true)}
+      [ -n "$danger_bin" ] || { echo "cargo-verdict: AArch64 post-link validation requires danger on PATH (or DANGER set)" >&2; exit 1; }
+      if ! val_json=$("$danger_bin" validate-arm64 "$out/verdict" --allow-traps --json); then
+        echo "cargo-verdict: AArch64 post-link validation failed for $program" >&2
+        printf '%s\n' "$val_json" >&2
+        exit 1
+      fi
+    fi
     mv -- "$out/verdict" "$output"
     report "whole-program safety verdict"
     exit 0

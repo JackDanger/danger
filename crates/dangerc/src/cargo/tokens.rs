@@ -210,10 +210,11 @@ impl<'a> Lexer<'a> {
 }
 
 fn lex(text: &str, rattle: bool) -> Result<Vec<Token>, String> {
-    let mut lexer = Lexer { text, at: 0 };
+    let at = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+    let mut lexer = Lexer { text, at };
     let mut list = Vec::new();
     if lexer.rest().starts_with("#!") && !lexer.rest().starts_with("#![") {
-        lexer.at = lexer.rest().find('\n').unwrap_or(text.len());
+        lexer.at += lexer.rest().find('\n').unwrap_or(lexer.rest().len());
     }
     while let Some(c) = lexer.peek(0) {
         let start = lexer.at;

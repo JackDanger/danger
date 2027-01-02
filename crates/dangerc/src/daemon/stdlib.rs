@@ -1,6 +1,7 @@
 //! Prebuilt Rattle standard-library fingerprinting, cache validation, and compilation.
 
 use crate::backend::{LocalToolchain, Target};
+use crate::cargo::panic::Panics;
 use crate::cli::toolchain::sha256_bytes;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -129,8 +130,12 @@ pub(crate) fn rattle_target_flag(target: Target) -> Option<&'static str> {
     }
 }
 
-fn stdlib_key_cache_path(tc: &LocalToolchain, target: Target, release: bool, unwinds: bool) -> PathBuf {
-    let mode = if unwinds { "unwind" } else { "abort" };
+fn stdlib_key_cache_path(tc: &LocalToolchain, target: Target, release: bool, panics: Panics) -> PathBuf {
+    let mode = match panics {
+        Panics::Abort => "abort",
+        Panics::UnwindMarked => "unwind",
+        Panics::UnwindAll => "unwind-all",
+    };
     let id = sha256_bytes(
         format!(
             "stdlib-key-cache-v1\n{}\n{}\n{}\n{release}\n{mode}\n",
@@ -249,7 +254,7 @@ pub(crate) fn stdlib_key(
     tc: &LocalToolchain,
     target: Target,
     release: bool,
-    unwinds: bool,
+    panics: Panics,
 ) -> Result<String, String> {
     let rattle_stamp = FileStamp::of(&tc.rattle)
         .ok_or_else(|| format!("cannot stat Rattle compiler {}", tc.rattle.display()))?;
@@ -261,8 +266,10 @@ pub(crate) fn stdlib_key(
         rattle_target_flag(target).unwrap_or("x86_64-linux"),
         release,
     );
-    if unwinds {
-        material.push_str("unwinds:true\n");
+    match panics {
+        Panics::Abort => {}
+        Panics::UnwindMarked => material.push_str("unwinds:true\n"),
+        Panics::UnwindAll => material.push_str("unwinds:all\n"),
     }
     let mut header_prefix = format!("v1\t{}\t", rattle_stamp.encode());
     // An installation manifest does not make the compiler's library trees
@@ -279,7 +286,7 @@ pub(crate) fn stdlib_key(
             header_prefix.push('\t');
         }
     }
-    let cache_path = stdlib_key_cache_path(tc, target, release, unwinds);
+    let cache_path = stdlib_key_cache_path(tc, target, release, panics);
     if let Some(cached) = try_cached_stdlib_key(&cache_path, &header_prefix) {
         return Ok(cached);
     }
@@ -492,17 +499,17 @@ fn bundled_stdlib_dir(
     tc: &LocalToolchain,
     target: Target,
     release: bool,
-    unwinds: bool,
+    panics: Panics,
     key: &str,
     is_arm64: bool,
 ) -> Option<PathBuf> {
-    if unwinds {
+    if panics != Panics::Abort {
         return None;
     }
     let tc_root = tc.sources.parent()?;
     let profile = if release { "release" } else { "debug" };
     let dir = tc_root.join("stdlib-built").join(profile);
-    if !stdlib_complete(&dir, is_arm64, false) {
+    if !stdlib_complete(&dir, is_arm64, Panics::Abort) {
         return None;
     }
     // Fast path: `.key` was already stamped for this exact (rattle, sources) FileStamp set.
@@ -536,10 +543,10 @@ pub(crate) fn seal_bundled_stdlib(tc_root: &Path, target: Target) -> bool {
         mir_cache: tc_root.join("stdlib-built"),
     };
     let is_arm64 = target == Target::Aarch64;
-    let Ok(key) = stdlib_key(&tc, target, false, false) else {
+    let Ok(key) = stdlib_key(&tc, target, false, Panics::Abort) else {
         return false;
     };
-    bundled_stdlib_dir(&tc, target, false, false, &key, is_arm64).is_some()
+    bundled_stdlib_dir(&tc, target, false, Panics::Abort, &key, is_arm64).is_some()
 }
 
 /// Ensures prebuilt `BuiltFiles` for the 7 Rattle standard library crates exist in
@@ -550,15 +557,15 @@ pub(crate) fn ensure_stdlib_built(
     tc: &LocalToolchain,
     target: Target,
     release: bool,
-    unwinds: bool,
+    panics: Panics,
 ) -> Result<(String, Vec<String>), String> {
-    let key = stdlib_key(tc, target, release, unwinds)?;
+    let key = stdlib_key(tc, target, release, panics)?;
     let dir = tc.mir_cache.join("stdlib-built").join(&key);
     let is_arm64 = target == Target::Aarch64;
-    if stdlib_complete(&dir, is_arm64, unwinds) {
+    if stdlib_complete(&dir, is_arm64, panics) {
         return Ok((key, stdlib_specs(&dir)));
     }
-    if let Some(bundled) = bundled_stdlib_dir(tc, target, release, unwinds, &key, is_arm64) {
+    if let Some(bundled) = bundled_stdlib_dir(tc, target, release, panics, &key, is_arm64) {
         return Ok((key, stdlib_specs(&bundled)));
     }
     let parent = dir.parent().ok_or("missing stdlib cache parent")?;
@@ -578,7 +585,7 @@ pub(crate) fn ensure_stdlib_built(
         .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
 
     // Re-check after acquiring lock in case a sibling process just built it.
-    if stdlib_complete(&dir, is_arm64, unwinds) {
+    if stdlib_complete(&dir, is_arm64, panics) {
         return Ok((key, stdlib_specs(&dir)));
     }
 
@@ -587,12 +594,12 @@ pub(crate) fn ensure_stdlib_built(
     fs::create_dir_all(&tmp)
         .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
 
-    let build_result = build_stdlib_into(tc, target, release, unwinds, is_arm64, &tmp);
+    let build_result = build_stdlib_into(tc, target, release, panics, is_arm64, &tmp);
     if let Err(err) = build_result {
         let _ = fs::remove_dir_all(&tmp);
         return Err(err);
     }
-    if !stdlib_outputs(&tmp, is_arm64, unwinds) || stdlib_key(tc, target, release, unwinds)? != key {
+    if !stdlib_outputs(&tmp, is_arm64, panics) || stdlib_key(tc, target, release, panics)? != key {
         let _ = fs::remove_dir_all(&tmp);
         return Err("Rattle standard library outputs are incomplete or the toolchain changed during the build".into());
     }
@@ -607,7 +614,8 @@ pub(crate) fn ensure_stdlib_built(
     Ok((key, stdlib_specs(&dir)))
 }
 
-fn stdlib_outputs(dir: &Path, is_arm64: bool, unwinds: bool) -> bool {
+fn stdlib_outputs(dir: &Path, is_arm64: bool, panics: Panics) -> bool {
+    let unwinds = panics != Panics::Abort;
     let extensions: &[&str] = match (is_arm64, unwinds) {
         (true, false) => &["rti", "rtc", "rtb"],
         (true, true) => &["rti", "rtc", "rtb", "rtb.unwind"],
@@ -619,8 +627,8 @@ fn stdlib_outputs(dir: &Path, is_arm64: bool, unwinds: bool) -> bool {
     })
 }
 
-fn stdlib_complete(dir: &Path, is_arm64: bool, unwinds: bool) -> bool {
-    dir.join(".complete").is_file() && stdlib_outputs(dir, is_arm64, unwinds)
+fn stdlib_complete(dir: &Path, is_arm64: bool, panics: Panics) -> bool {
+    dir.join(".complete").is_file() && stdlib_outputs(dir, is_arm64, panics)
 }
 
 pub(super) fn stdlib_specs(dir: &Path) -> Vec<String> {
@@ -635,7 +643,7 @@ struct StdlibBuild<'a> {
     tc: &'a LocalToolchain,
     target_flag: Option<&'a str>,
     release: bool,
-    unwinds: bool,
+    panics: Panics,
     is_arm64: bool,
     out: &'a Path,
 }
@@ -644,7 +652,7 @@ fn build_stdlib_into(
     tc: &LocalToolchain,
     target: Target,
     release: bool,
-    unwinds: bool,
+    panics: Panics,
     is_arm64: bool,
     out: &Path,
 ) -> Result<(), String> {
@@ -652,7 +660,7 @@ fn build_stdlib_into(
         tc,
         target_flag: rattle_target_flag(target),
         release,
-        unwinds,
+        panics,
         is_arm64,
         out,
     };
@@ -687,7 +695,8 @@ fn build_stdlib_into(
 }
 
 fn build_one_stdlib_crate(cfg: StdlibBuild<'_>, name: &str, deps: &[&str]) -> Result<(), String> {
-    let StdlibBuild { tc, target_flag, release, unwinds, is_arm64, out } = cfg;
+    let StdlibBuild { tc, target_flag, release, panics, is_arm64, out } = cfg;
+    let unwinds = panics != Panics::Abort;
     let root = tc.sources.join("library").join(name).join("src/lib.rt");
     let mut common: Vec<OsString> = vec![
         "--library-crates".into(),
@@ -752,6 +761,9 @@ fn build_one_stdlib_crate(cfg: StdlibBuild<'_>, name: &str, deps: &[&str]) -> Re
             .arg(name);
         if unwinds {
             cmd.arg("--panic").arg("unwind");
+        }
+        if panics == Panics::UnwindAll {
+            cmd.arg("--unwind-as-rust");
         }
         if release {
             cmd.arg("--no-debug-assertions").arg(name);

@@ -251,6 +251,10 @@ impl Build<'_> {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
+        self.validate_for(false)
+    }
+
+    pub(crate) fn validate_for(&self, library: bool) -> Result<(), String> {
         supports(self.backend, self.target, self.verdict)?;
         if self.backend == Backend::Rustc && self.target != Target::host() {
             return Err(format!(
@@ -275,7 +279,7 @@ impl Build<'_> {
             crate::cargo::panic::refuse(
                 self.backend,
                 self.verdict,
-                false,
+                library,
                 crate::cargo::panic::Panics::UnwindMarked,
                 "#![panic(unwind)]",
             )?;
@@ -421,8 +425,13 @@ impl Build<'_> {
             canonical.clone()
         };
         let unwinds = self.unwinds();
+        let panics = if unwinds {
+            crate::cargo::panic::Panics::UnwindMarked
+        } else {
+            crate::cargo::panic::Panics::Abort
+        };
         let (stdlib_key, stdlib_specs) =
-            crate::daemon::ensure_stdlib_built(tc, self.target, self.release, unwinds)?;
+            crate::daemon::ensure_stdlib_built(tc, self.target, self.release, panics)?;
         let mut extra_options = Vec::new();
         if unwinds {
             extra_options.push("--panic".to_string());
@@ -578,7 +587,7 @@ impl Build<'_> {
     /// Use the same no-link protocol as an alternate Cargo library build.
     /// The host returns a compilation receipt, never executable bytes.
     pub fn compile_library(&self, edition: &str, verbose: bool) -> Result<(), String> {
-        self.validate()?;
+        self.validate_for(true)?;
         let started = Instant::now();
         self.remote_build(edition, true)?.download(true)?;
         if verbose {
