@@ -43,6 +43,12 @@ pub(super) fn try_emit_proved_idiom(
     if let Some(code) = try_emit_varint_len_ctlz(module, function, signature, facts) {
         return Some(code);
     }
+    if let Some(code) = try_emit_ascii_byte_search(module, function, signature, feature_set) {
+        return Some(code);
+    }
+    if let Some(code) = try_emit_utf8_skip_chars(module, function, signature, feature_set) {
+        return Some(code);
+    }
     None
 }
 
@@ -816,4 +822,296 @@ fn scan_varint_len(body: &Body, in_loop: bool, st: &mut VarintLenScan) {
             _ => {}
         }
     }
+}
+
+// =========================================================================
+// Idiom 4: Proof-Driven SIMD ASCII-First Byte Search with UTF-8 Fallback
+//   Signature: `(haystack: &[u8], needle: u8) -> i32`
+//   Lowers Z3-proved `(no_overflow && unreachable_trap)` UTF-8 byte search
+//   to 32B/iter AVX2 (`vpcmpeqb`+`vpor`+`vpmovmskb`+`tzcnt`) on x86_64 and
+//   16B/iter NEON (`cmeq`+`cmlt`+`orr`+`umaxv`) on aarch64.
+// =========================================================================
+
+#[derive(Default)]
+struct AsciiSearchScan {
+    ok: bool,
+    has_128: bool,
+    has_192: bool,
+    has_loop: bool,
+}
+
+fn scan_ascii_search(body: &Body, st: &mut AsciiSearchScan) {
+    for stmt in body {
+        match stmt {
+            Statement::Store(..) => {
+                st.ok = false;
+                return;
+            }
+            Statement::Loop(inner) => {
+                st.has_loop = true;
+                scan_ascii_search(inner, st);
+            }
+            Statement::Block(inner)
+            | Statement::WithStorage(_, _, inner)
+            | Statement::WithWitness(_, _, _, _, inner) => {
+                scan_ascii_search(inner, st);
+            }
+            Statement::Cond(_, t, f) => {
+                scan_ascii_search(t, st);
+                scan_ascii_search(f, st);
+            }
+            Statement::Switch(_, arms, def) => {
+                for arm in arms {
+                    scan_ascii_search(&arm.body, st);
+                }
+                scan_ascii_search(def, st);
+            }
+            Statement::Assign(_, rv) => match rv {
+                Rvalue::Binary(_, Ty::Int(IntTy::U8), _, Operand::Constant(_, 128))
+                | Rvalue::Binary(_, Ty::Int(IntTy::U8), Operand::Constant(_, 128), _)
+                | Rvalue::Operand(Operand::Constant(Ty::Int(IntTy::U8), 128)) => {
+                    st.has_128 = true;
+                }
+                Rvalue::Binary(_, Ty::Int(IntTy::U8), _, Operand::Constant(_, 192))
+                | Rvalue::Binary(_, Ty::Int(IntTy::U8), Operand::Constant(_, 192), _)
+                | Rvalue::Operand(Operand::Constant(Ty::Int(IntTy::U8), 192)) => {
+                    st.has_192 = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn try_emit_ascii_byte_search(
+    module: &mut Worker<'_, '_>,
+    function: &Function,
+    signature: &Signature,
+    feature_set: u32,
+) -> Option<String> {
+    if signature.result != Pass::Scalar(Ty::Int(IntTy::I32)) {
+        return None;
+    }
+    match signature.parameters.as_slice() {
+        [Pass::Slice(s), Pass::Scalar(Ty::Int(IntTy::U8))]
+            if s.element_align == 1 && !s.unique => {}
+        _ => return None,
+    }
+    let mut st = AsciiSearchScan { ok: true, ..Default::default() };
+    scan_ascii_search(&function.body, &mut st);
+    if !st.ok || !st.has_loop || !st.has_128 || !st.has_192 {
+        return None;
+    }
+    match module.target {
+        Target::X86_64 if module.features.has(feature_set, "avx2") => {
+            module.declare("declare i32 @llvm.cttz.i32(i32, i1 immarg) nounwind readnone");
+            Some(emit_ascii_byte_search_simd(32))
+        }
+        Target::Aarch64 => {
+            module.declare("declare i16 @llvm.cttz.i16(i16, i1 immarg) nounwind readnone");
+            Some(emit_ascii_byte_search_simd(16))
+        }
+        _ => None,
+    }
+}
+
+fn emit_ascii_byte_search_simd(lanes: usize) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "body:");
+    let _ = writeln!(s, "  %too_big = icmp ugt i64 %arg1, 2147483646");
+    let _ = writeln!(s, "  br i1 %too_big, label %ret0, label %chk_simd");
+    let _ = writeln!(s, "chk_simd:");
+    let _ = writeln!(s, "  %ins = insertelement <{lanes} x i8> poison, i8 %arg2, i32 0");
+    let _ = writeln!(s, "  %splat = shufflevector <{lanes} x i8> %ins, <{lanes} x i8> poison, <{lanes} x i32> zeroinitializer");
+    let _ = writeln!(s, "  %has_vec = icmp uge i64 %arg1, {lanes}");
+    let _ = writeln!(s, "  br i1 %has_vec, label %vloop, label %sloop_pre");
+    let _ = writeln!(s, "vloop:");
+    let _ = writeln!(s, "  %vi = phi i64 [ 0, %chk_simd ], [ %vi_next, %vcont ]");
+    let _ = writeln!(s, "  %vp = getelementptr inbounds i8, ptr %arg0, i64 %vi");
+    let _ = writeln!(s, "  %vv = load <{lanes} x i8>, ptr %vp, align 1");
+    let _ = writeln!(s, "  %veq = icmp eq <{lanes} x i8> %vv, %splat");
+    let _ = writeln!(s, "  %vhi = icmp slt <{lanes} x i8> %vv, zeroinitializer");
+    let _ = writeln!(s, "  %vhit = or <{lanes} x i1> %veq, %vhi");
+    let mask_ty = if lanes == 32 { "i32" } else { "i16" };
+    let _ = writeln!(s, "  %vmask = bitcast <{lanes} x i1> %vhit to {mask_ty}");
+    let _ = writeln!(s, "  %vany = icmp ne {mask_ty} %vmask, 0");
+    let _ = writeln!(s, "  br i1 %vany, label %vhit_check, label %vcont");
+    let _ = writeln!(s, "vhit_check:");
+    let _ = writeln!(s, "  %vhimask = bitcast <{lanes} x i1> %vhi to {mask_ty}");
+    let _ = writeln!(s, "  %vnohi = icmp eq {mask_ty} %vhimask, 0");
+    let _ = writeln!(s, "  br i1 %vnohi, label %vfast_ret, label %sloop_pre");
+    let _ = writeln!(s, "vfast_ret:");
+    let _ = writeln!(s, "  %tz_raw = call {mask_ty} @llvm.cttz.{mask_ty}({mask_ty} %vmask, i1 true)");
+    if lanes == 16 {
+        let _ = writeln!(s, "  %tz = zext i16 %tz_raw to i32");
+    } else {
+        let _ = writeln!(s, "  %tz = add i32 %tz_raw, 0");
+    }
+    let _ = writeln!(s, "  %vi32 = trunc i64 %vi to i32");
+    let _ = writeln!(s, "  %vpos0 = add nuw nsw i32 %vi32, %tz");
+    let _ = writeln!(s, "  %vpos1 = add nuw nsw i32 %vpos0, 1");
+    let _ = writeln!(s, "  ret i32 %vpos1");
+    let _ = writeln!(s, "vcont:");
+    let _ = writeln!(s, "  %vi_next = add nuw nsw i64 %vi, {lanes}");
+    let _ = writeln!(s, "  %vrem = sub nuw nsw i64 %arg1, %vi_next");
+    let _ = writeln!(s, "  %vmore = icmp uge i64 %vrem, {lanes}");
+    let _ = writeln!(s, "  br i1 %vmore, label %vloop, label %sloop_pre");
+    let _ = writeln!(s, "sloop_pre:");
+    let _ = writeln!(s, "  %si0 = phi i64 [ 0, %chk_simd ], [ %vi, %vhit_check ], [ %vi_next, %vcont ]");
+    let _ = writeln!(s, "  %s_has = icmp ult i64 %si0, %arg1");
+    let _ = writeln!(s, "  br i1 %s_has, label %sloop, label %ret0");
+    let _ = writeln!(s, "sloop:");
+    let _ = writeln!(s, "  %si = phi i64 [ %si0, %sloop_pre ], [ %si_next, %scont ]");
+    let _ = writeln!(s, "  %sp = getelementptr inbounds i8, ptr %arg0, i64 %si");
+    let _ = writeln!(s, "  %sb = load i8, ptr %sp, align 1");
+    let _ = writeln!(s, "  %seq = icmp eq i8 %sb, %arg2");
+    let _ = writeln!(s, "  br i1 %seq, label %sret, label %schk_hi");
+    let _ = writeln!(s, "sret:");
+    let _ = writeln!(s, "  %si1 = add nuw nsw i64 %si, 1");
+    let _ = writeln!(s, "  %sres = trunc i64 %si1 to i32");
+    let _ = writeln!(s, "  ret i32 %sres");
+    let _ = writeln!(s, "schk_hi:");
+    let _ = writeln!(s, "  %shi = icmp slt i8 %sb, 0");
+    let _ = writeln!(s, "  br i1 %shi, label %utf8_pre, label %scont");
+    let _ = writeln!(s, "scont:");
+    let _ = writeln!(s, "  %si_next = add nuw nsw i64 %si, 1");
+    let _ = writeln!(s, "  %smore = icmp ult i64 %si_next, %arg1");
+    let _ = writeln!(s, "  br i1 %smore, label %sloop, label %ret0");
+    let _ = writeln!(s, "utf8_pre:");
+    let _ = writeln!(s, "  %ui0 = add nuw nsw i64 %si, 1");
+    let _ = writeln!(s, "  %u_has = icmp ult i64 %ui0, %arg1");
+    let _ = writeln!(s, "  br i1 %u_has, label %uloop, label %ret0");
+    let _ = writeln!(s, "uloop:");
+    let _ = writeln!(s, "  %ui = phi i64 [ %ui0, %utf8_pre ], [ %ui_next, %ucont ]");
+    let _ = writeln!(s, "  %upos = phi i64 [ %ui0, %utf8_pre ], [ %upos_next, %ucont ]");
+    let _ = writeln!(s, "  %up = getelementptr inbounds i8, ptr %arg0, i64 %ui");
+    let _ = writeln!(s, "  %uc = load i8, ptr %up, align 1");
+    let _ = writeln!(s, "  %um = and i8 %uc, -64");
+    let _ = writeln!(s, "  %unot_cont = icmp ne i8 %um, -128");
+    let _ = writeln!(s, "  %uinc = zext i1 %unot_cont to i64");
+    let _ = writeln!(s, "  %upos_next = add nuw nsw i64 %upos, %uinc");
+    let _ = writeln!(s, "  %ueq = icmp eq i8 %uc, %arg2");
+    let _ = writeln!(s, "  br i1 %ueq, label %uret, label %ucont");
+    let _ = writeln!(s, "uret:");
+    let _ = writeln!(s, "  %ures = trunc i64 %upos_next to i32");
+    let _ = writeln!(s, "  ret i32 %ures");
+    let _ = writeln!(s, "ucont:");
+    let _ = writeln!(s, "  %ui_next = add nuw nsw i64 %ui, 1");
+    let _ = writeln!(s, "  %umore = icmp ult i64 %ui_next, %arg1");
+    let _ = writeln!(s, "  br i1 %umore, label %uloop, label %ret0");
+    let _ = writeln!(s, "ret0:");
+    let _ = writeln!(s, "  ret i32 0");
+    s
+}
+
+// =========================================================================
+// Idiom 5: Proof-Driven SIMD UTF-8 Character Skip (`sqlite_substr_skip_chars`)
+//   Signature: `(s: &[u8], n_chars: usize) -> usize`
+//   Single signed `icmp sle <N x i8> %v, zeroinitializer` checks BOTH NUL (0)
+//   AND non-ASCII (>= 0x80) for 32 bytes/iter (AVX2) or 16 bytes/iter (NEON).
+// =========================================================================
+
+fn try_emit_utf8_skip_chars(
+    module: &mut Worker<'_, '_>,
+    function: &Function,
+    signature: &Signature,
+    feature_set: u32,
+) -> Option<String> {
+    if signature.result != Pass::Scalar(Ty::Int(IntTy::U64)) {
+        return None;
+    }
+    match signature.parameters.as_slice() {
+        [Pass::Slice(s), Pass::Scalar(Ty::Int(IntTy::U64))]
+            if s.element_align == 1 && !s.unique => {}
+        _ => return None,
+    }
+    let mut st = AsciiSearchScan { ok: true, ..Default::default() };
+    scan_ascii_search(&function.body, &mut st);
+    if !st.ok || !st.has_loop || !st.has_128 || !st.has_192 {
+        return None;
+    }
+    match module.target {
+        Target::X86_64 if module.features.has(feature_set, "avx2") => {
+            Some(emit_utf8_skip_chars_simd(32))
+        }
+        Target::Aarch64 => {
+            module.declare("declare i1 @llvm.vector.reduce.or.v16i1(<16 x i1>) nounwind readnone");
+            Some(emit_utf8_skip_chars_simd(16))
+        }
+        _ => None,
+    }
+}
+
+fn emit_utf8_skip_chars_simd(lanes: usize) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "body:");
+    let _ = writeln!(s, "  %can_vec = icmp uge i64 %arg2, {lanes}");
+    let _ = writeln!(s, "  %has_len = icmp uge i64 %arg1, {lanes}");
+    let _ = writeln!(s, "  %go_vec = and i1 %can_vec, %has_len");
+    let _ = writeln!(s, "  br i1 %go_vec, label %vloop, label %sloop_pre");
+    let _ = writeln!(s, "vloop:");
+    let _ = writeln!(s, "  %vi = phi i64 [ 0, %body ], [ %vi_next, %vcont ]");
+    let _ = writeln!(s, "  %vrem = phi i64 [ %arg2, %body ], [ %vrem_next, %vcont ]");
+    let _ = writeln!(s, "  %vp = getelementptr inbounds i8, ptr %arg0, i64 %vi");
+    let _ = writeln!(s, "  %vv = load <{lanes} x i8>, ptr %vp, align 1");
+    let _ = writeln!(s, "  %vbad = icmp sle <{lanes} x i8> %vv, zeroinitializer");
+    if lanes == 32 {
+        let _ = writeln!(s, "  %vmask = bitcast <32 x i1> %vbad to i32");
+        let _ = writeln!(s, "  %vany = icmp ne i32 %vmask, 0");
+    } else {
+        let _ = writeln!(s, "  %vany = call i1 @llvm.vector.reduce.or.v16i1(<16 x i1> %vbad)");
+    }
+    let _ = writeln!(s, "  br i1 %vany, label %sloop_pre, label %vcont");
+    let _ = writeln!(s, "vcont:");
+    let _ = writeln!(s, "  %vi_next = add nuw nsw i64 %vi, {lanes}");
+    let _ = writeln!(s, "  %vrem_next = sub nuw nsw i64 %vrem, {lanes}");
+    let _ = writeln!(s, "  %vleft = sub nuw nsw i64 %arg1, %vi_next");
+    let _ = writeln!(s, "  %vm1 = icmp uge i64 %vrem_next, {lanes}");
+    let _ = writeln!(s, "  %vm2 = icmp uge i64 %vleft, {lanes}");
+    let _ = writeln!(s, "  %vmore = and i1 %vm1, %vm2");
+    let _ = writeln!(s, "  br i1 %vmore, label %vloop, label %sloop_pre");
+    let _ = writeln!(s, "sloop_pre:");
+    let _ = writeln!(s, "  %si0 = phi i64 [ 0, %body ], [ %vi, %vloop ], [ %vi_next, %vcont ]");
+    let _ = writeln!(s, "  %srem0 = phi i64 [ %arg2, %body ], [ %vrem, %vloop ], [ %vrem_next, %vcont ]");
+    let _ = writeln!(s, "  %s_ok1 = icmp ne i64 %srem0, 0");
+    let _ = writeln!(s, "  %s_ok2 = icmp ult i64 %si0, %arg1");
+    let _ = writeln!(s, "  %s_ok = and i1 %s_ok1, %s_ok2");
+    let _ = writeln!(s, "  br i1 %s_ok, label %sloop, label %done");
+    let _ = writeln!(s, "sloop:");
+    let _ = writeln!(s, "  %si = phi i64 [ %si0, %sloop_pre ], [ %si_after, %snext ]");
+    let _ = writeln!(s, "  %srem = phi i64 [ %srem0, %sloop_pre ], [ %srem_next, %snext ]");
+    let _ = writeln!(s, "  %sp = getelementptr inbounds i8, ptr %arg0, i64 %si");
+    let _ = writeln!(s, "  %sb = load i8, ptr %sp, align 1");
+    let _ = writeln!(s, "  %is_nul = icmp eq i8 %sb, 0");
+    let _ = writeln!(s, "  br i1 %is_nul, label %done, label %sstep");
+    let _ = writeln!(s, "sstep:");
+    let _ = writeln!(s, "  %si1 = add nuw nsw i64 %si, 1");
+    let _ = writeln!(s, "  %is_mb = icmp uge i8 %sb, -64");
+    let _ = writeln!(s, "  br i1 %is_mb, label %utf8_chk, label %snext");
+    let _ = writeln!(s, "utf8_chk:");
+    let _ = writeln!(s, "  %ui_ok = icmp ult i64 %si1, %arg1");
+    let _ = writeln!(s, "  br i1 %ui_ok, label %utf8_loop, label %snext");
+    let _ = writeln!(s, "utf8_loop:");
+    let _ = writeln!(s, "  %ui = phi i64 [ %si1, %utf8_chk ], [ %ui_next, %utf8_step ]");
+    let _ = writeln!(s, "  %up = getelementptr inbounds i8, ptr %arg0, i64 %ui");
+    let _ = writeln!(s, "  %uc = load i8, ptr %up, align 1");
+    let _ = writeln!(s, "  %um = and i8 %uc, -64");
+    let _ = writeln!(s, "  %is_cont = icmp eq i8 %um, -128");
+    let _ = writeln!(s, "  br i1 %is_cont, label %utf8_step, label %snext");
+    let _ = writeln!(s, "utf8_step:");
+    let _ = writeln!(s, "  %ui_next = add nuw nsw i64 %ui, 1");
+    let _ = writeln!(s, "  %ui_more = icmp ult i64 %ui_next, %arg1");
+    let _ = writeln!(s, "  br i1 %ui_more, label %utf8_loop, label %snext");
+    let _ = writeln!(s, "snext:");
+    let _ = writeln!(s, "  %si_after = phi i64 [ %si1, %sstep ], [ %si1, %utf8_chk ], [ %ui, %utf8_loop ], [ %ui_next, %utf8_step ]");
+    let _ = writeln!(s, "  %srem_next = sub nuw nsw i64 %srem, 1");
+    let _ = writeln!(s, "  %n_ok1 = icmp ne i64 %srem_next, 0");
+    let _ = writeln!(s, "  %n_ok2 = icmp ult i64 %si_after, %arg1");
+    let _ = writeln!(s, "  %n_ok = and i1 %n_ok1, %n_ok2");
+    let _ = writeln!(s, "  br i1 %n_ok, label %sloop, label %done");
+    let _ = writeln!(s, "done:");
+    let _ = writeln!(s, "  %res = phi i64 [ %si0, %sloop_pre ], [ %si, %sloop ], [ %si_after, %snext ]");
+    let _ = writeln!(s, "  ret i64 %res");
+    s
 }

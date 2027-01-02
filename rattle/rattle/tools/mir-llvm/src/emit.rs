@@ -4616,6 +4616,9 @@ impl FunctionEmitter<'_, '_, '_> {
         }
         match ordering {
             Ordering::SeqCst => AtomicOrder::SeqCst,
+            Ordering::AcquireRelease if self.relaxed && self.module.machine == Machine::C11 => {
+                AtomicOrder::ProvedMonotonic
+            }
             Ordering::AcquireRelease if self.relaxed => AtomicOrder::Relaxed,
             Ordering::AcquireRelease => AtomicOrder::AcquireRelease,
         }
@@ -4698,6 +4701,7 @@ fn count_accesses(body: &Body, accesses: &mut u32, plain: &mut bool) {
 pub enum Machine {
     AcquireRelease,
     Weak,
+    C11,
 }
 
 enum LocalWrite<'a> {

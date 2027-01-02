@@ -835,7 +835,11 @@ impl<'b, 'p> Worker<'b, 'p> {
         }
         let landings = self.landings(id, known, &environment, function, arguments)?;
         let reference_attributes = self.reference_attributes(id, arguments, function, &environment);
-        let relaxing = if self.machine == Machine::Weak { weak::relaxing(id) } else { None };
+        let relaxing = if matches!(self.machine, Machine::Weak | Machine::C11) {
+            weak::relaxing(id)
+        } else {
+            None
+        };
         let relaxed = relaxing == Some(Relaxing::Access) && is_relaxed_atomic(function);
         let proof_facts = self.proof_facts.lookup_for_function(id, fn_path, function)?.cloned();
         if matches!(function.entry, Entry::Start)

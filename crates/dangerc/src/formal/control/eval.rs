@@ -4416,6 +4416,41 @@ impl<'w> Eval<'w> {
         if name == "__dg_holder" {
             return self.holder(args, line);
         }
+        if args.len() == 1 && (name.ends_with("::from_le_bytes") || name.ends_with("::from_be_bytes")) {
+            let be = name.ends_with("::from_be_bytes");
+            let ty_name = if be {
+                name.trim_end_matches("::from_be_bytes")
+            } else {
+                name.trim_end_matches("::from_le_bytes")
+            };
+            if let Ty::Int(w, signed) = parse_ty(ty_name) {
+                if matches!(w, 16 | 32 | 64) {
+                    let nbytes = (w / 8) as usize;
+                    let got = self.expr(&args[0])?;
+                    if let Val::Array(elems) = got {
+                        if elems.len() == nbytes {
+                            let mut acc = self.terms.bv(w, 0);
+                            for (k, elem) in elems.into_iter().enumerate() {
+                                let byte = match elem {
+                                    Val::Int { t, .. } => self.terms.resize(t, w, false),
+                                    Val::Lit(n, _) => self.terms.bv(w, (n as u64) & 0xff),
+                                    _ => return refuse(line, format!("the call `{name}(..)`")),
+                                };
+                                let shift = if be { w - 8 - 8 * (k as u32) } else { 8 * (k as u32) };
+                                let shifted = if shift == 0 {
+                                    byte
+                                } else {
+                                    let s = self.terms.bv(w, u64::from(shift));
+                                    self.terms.bin("bvshl", byte, s)
+                                };
+                                acc = self.terms.bin("bvor", acc, shifted);
+                            }
+                            return Ok(Val::Int { signed, t: acc });
+                        }
+                    }
+                }
+            }
+        }
         if args.len() == 1 && name.ends_with("::from") {
             // `u64::from(u8)` and its width-widening family, which rustc reads as the cast that
             // keeps every value: the same number, told in the type that asked.

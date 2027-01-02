@@ -205,6 +205,7 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
                 machine = match words.next().map(String::as_str) {
                     Some("acquire-release") => emit::Machine::AcquireRelease,
                     Some("weak") => emit::Machine::Weak,
+                    Some("c11") => emit::Machine::C11,
                     other => return Err(format!("no machine {}\n{USAGE}", other.unwrap_or("given"))),
                 };
             }
@@ -221,7 +222,7 @@ fn emit_command(arguments: &[String], replay: bool) -> Result<(), String> {
     let verified = verdict.is_some();
     let mut tv_verdict = None;
     if verify_codegen {
-        if unwinds || shard_dir.is_some() || shims.is_some() || machine == emit::Machine::Weak {
+        if unwinds || shard_dir.is_some() || shims.is_some() || matches!(machine, emit::Machine::Weak | emit::Machine::C11) {
             return Err("--verify-codegen needs unsharded MIR and a supported machine".into());
         }
         if let Some(path) = &verdict {
