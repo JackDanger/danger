@@ -562,6 +562,13 @@ fn a_proof_by_cases_says_which_params_it_holds_at_the_model_s_value() {
 }
 
 #[test]
+fn a_run_shown_by_cases_has_only_steps_that_it_takes() {
+    let dir = Dir::new("idle", "spec S {\n    var x: u64 = 1;\n    action up() when x < 9 split on x in 0..50 { x += 1; }\n    invariant low: x <= 4;\n}\n");
+    let text = dir.prove(&[], 1);
+    assert!(text.contains("4. up with x == 4") && !text.contains("5. up"), "four steps lead from 1 to 5: {text}");
+}
+
+#[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";
     let text = Dir::new("saturating", model).prove(&[], 0);

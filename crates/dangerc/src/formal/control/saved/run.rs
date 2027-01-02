@@ -74,6 +74,7 @@ pub fn far() -> Meter {
 
 /// A run to a state in which `bad` holds, as [`reach`] finds it or a longer one that z3 does within what `most`
 /// has left. So it is for what is told, and not for each fact that an attempt fails to keep.
+/// A step that leaves the state as it was, such as an action whose guard is false, is no part of it.
 pub fn reach_far(terms: &Terms, system: &System<'_>, names: &Names, bad: T, most: &Meter) -> Option<Run> {
     match search(terms, system, names, bad) {
         Searched::Found(run) => Some(run),
@@ -290,6 +291,13 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T, meter: &M
     if steps.is_empty() || steps.len() > BMC_MAX_STEPS {
         return None;
     }
+    let whole: Vec<bool> = steps
+        .iter()
+        .map(|(s, after)| {
+            let all = leaves(&now, &view(&terms, &s.next), &s.next);
+            after.iter().all(Option::is_some) && (0..all.len()).all(|k| active_indices.contains(&k) || all[k] == all_vars[k])
+        })
+        .collect();
     let mut fixed_consts: Set = system.params.iter().map(|(_, t, _)| *t).collect();
     for slot in &system.state.slots {
         fixed_consts.insert(slot.index);
@@ -336,6 +344,7 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T, meter: &M
 
     let mut cur_state = init_state;
     let mut acts: Vec<T> = Vec::new();
+    let mut idle: Vec<T> = Vec::new();
     for depth in 0..=BMC_MAX_DEPTH {
         if depth > 0 {
             let next_state: Vec<T> = (0..vars.len())
@@ -386,6 +395,7 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T, meter: &M
             step_asserts.push(terms.implies(stutter_act, stutter_body));
             send_new(&mut z3, &terms, &mut declared, &step_asserts).ok()?;
             acts.push(act_d);
+            idle.push(stutter_body);
             cur_state = next_state;
         }
         if !BMC_MILESTONES.contains(&depth) {
@@ -426,6 +436,8 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T, meter: &M
                     .filter(|(v, _)| terms.is_word(*v) || terms.sort(*v) == Sort::Scalar(Scalar::Bool))
                     .collect();
                 query_terms.extend(scalar_pairs.iter().map(|(_, t)| *t));
+                let idle_start = query_terms.len();
+                query_terms.extend(&idle);
                 let mut parsed = vec![0u64; query_terms.len()];
                 let mut z3_pos = Vec::new();
                 let mut names_q = Vec::new();
@@ -449,7 +461,8 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T, meter: &M
                 let param_vals = &parsed[params_start..idx_start];
                 let slot_indices = &parsed[idx_start..exists_start];
                 let slot_exists = &parsed[exists_start..scalars_start];
-                let scalar_vals = &parsed[scalars_start..];
+                let scalar_vals = &parsed[scalars_start..idle_start];
+                let idle_vals = &parsed[idle_start..];
                 let mut state_vals: HashMap<T, u64> = HashMap::new();
                 for ((n, t, _), &v) in system.params.iter().zip(param_vals) {
                     let _ = n;
@@ -464,8 +477,8 @@ fn bmc(orig_terms: &Terms, system: &System<'_>, names: &Names, bad: T, meter: &M
                 }
                 let mut taken = Vec::new();
                 let mut movers = Vec::new();
-                for &m in act_vals {
-                    if m as usize >= steps.len() {
+                for (&m, &idle) in act_vals.iter().zip(idle_vals) {
+                    if m as usize >= steps.len() || (idle == 1 && whole[m as usize]) {
                         continue;
                     }
                     let Some((step, _)) = steps.get(m as usize) else { continue };
