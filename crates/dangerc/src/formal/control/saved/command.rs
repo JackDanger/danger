@@ -618,7 +618,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         let proved = ledger.read();
         if let Some(missing) = request.assume.iter().find(|a| !proved.contains(*a)) {
             return Err(format!(
-                "--assume {missing}: no run of {} as it is now proved `{missing}`. Run `{}` first: a lemma is assumed only once it is proved, and a proof under --only rests on the claims it assumed, so it is not recorded on its own",
+                "--assume {missing}: no run of {} as it is now proved `{missing}`. Run `{}` first: a lemma is assumed only once it is proved, and a proof under --only rests on the claims it assumed, so it is not recorded on its own, nor is one that holds only up to an overflow or a panic or for some sizes",
                 request.file.display(),
                 try_line(&request.file, &request.variants, request.model.as_deref(), &[]),
             ));
@@ -1928,7 +1928,7 @@ impl Ledger {
         }
         let declared = program.invariants.iter().chain(&program.lemmas).map(|c| c.name.as_str()).filter(|n| *n != ONLY_TRUE);
         let proved: Vec<&str> = declared
-            .filter(|n| proves(&out.findings, n))
+            .filter(|n| out.findings.iter().any(|f| f.severity == Severity::Pass && f.message.contains(&format!("`{n}`:")) && is_unlimited(program, f)))
             .filter(|n| !out.findings.iter().any(|f| f.severity == Severity::Error && f.message.contains(&format!("`{n}`"))))
             .collect();
         if proved.is_empty() {
@@ -1944,9 +1944,81 @@ impl Ledger {
     }
 }
 
+/// Whether the proof that `found` tells of covers every run, past any overflow and panic and for every
+/// size that the program allows. Another proof may assume only such a claim, since it would not say
+/// where the claim stops. Only a lemma outside a spec has no certificate, so its words decide.
+fn is_unlimited(program: &Program, found: &Finding) -> bool {
+    use crate::formal::{claims::are_stated, Arithmetic, ParamScope};
+    if let Some(c) = &found.certificate {
+        let every = c.params.iter().all(|(_, scope)| *scope == ParamScope::Every);
+        return every && c.arithmetic == Arithmetic::Wraps && c.outlives_panics && c.given.is_empty() && are_stated(program, &c.bounds);
+    }
+    let said = &found.message;
+    if [", up to the first ", ", only with ", ", provided "].iter().any(|limit| said.contains(limit)) {
+        return false;
+    }
+    let Some((_, limits)) = said.split_once(" where ") else { return true };
+    let limits = limits.trim_end_matches(" (z3)").split(';').next().unwrap_or_default();
+    are_stated(program, &limits.split(" and ").map(str::to_owned).collect::<Vec<_>>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`is_unlimited`] knows the limits of a lemma by the words of its finding, so each way to put a
+    /// limit in words is held to it here, as the prover prints it.
+    #[test]
+    fn a_proof_with_any_limit_is_not_unlimited() {
+        use crate::formal::{claims::covers, Arithmetic, Certificate, Engine, MemoryOrder, ParamScope};
+        let read = |source: &str| crate::parser::parse(crate::lexer::lex(source).unwrap()).unwrap().for_build(Only::Model);
+        let program = read("param N: usize = 3; model { constraint N <= 9; } shared x: usize = 0; proc p { store x = N; } invariant c: x <= N;");
+        let whole = Certificate {
+            kind: Kind::Invariant,
+            invariant: "c".into(),
+            engine: Engine::Control,
+            variants: Vec::new(),
+            params: vec![("N".into(), ParamScope::Every)],
+            assumptions: Vec::new(),
+            bounds: Vec::new(),
+            order: MemoryOrder::SequentiallyConsistent,
+            arithmetic: Arithmetic::Wraps,
+            outlives_panics: true,
+            given: Vec::new(),
+        };
+        let both = |c: &Certificate| {
+            let by_words = Finding::pass("m", "lemma", None, format!("`c`: {}", covers(c, &program)));
+            let by_data = Finding { certificate: Some(c.clone()), ..Finding::pass("m", "lemma", None, "`c`: proved") };
+            [is_unlimited(&program, &by_words), is_unlimited(&program, &by_data)]
+        };
+        assert_eq!(both(&whole), [true; 2]);
+        assert_eq!(both(&Certificate { bounds: vec!["N <= 9".into()], ..whole.clone() }), [true; 2], "the model says so itself");
+        for limited in [
+            Certificate { params: vec![("N".into(), ParamScope::Only("3".into()))], ..whole.clone() },
+            Certificate { bounds: vec!["N <= 4".into()], ..whole.clone() },
+            Certificate { arithmetic: Arithmetic::UntilOverflow, ..whole.clone() },
+            Certificate { outlives_panics: false, ..whole.clone() },
+        ] {
+            assert_eq!(both(&limited), [false; 2], "{}", covers(&limited, &program));
+        }
+        if !super::super::super::super::live_z3() {
+            return;
+        }
+        for (limit, source) in [
+            ("an overflow", "shared x: u8 = 0; shared s: u8 = 0; proc p { loop { fetch x += 1; store s = 1; } } lemma c: s == 0 || x >= 1; invariant d: s <= 1;"),
+            ("a panic", "shared x: u64 = 0; proc p { let v: u64 = choose(0..9); assert!(v < 5); store x = v; } lemma c: x < 5; invariant d: x < 9;"),
+        ] {
+            let program = read(source);
+            let found = super::super::super::findings(&program, BUDGET);
+            let of_lemma = |f: &&Finding| f.severity == Severity::Pass && f.message.starts_with("lemma `");
+            let told: Vec<&Finding> = found.iter().filter(of_lemma).collect();
+            assert!(!told.is_empty(), "up to {limit}: {found:?}");
+            for f in told {
+                let by_words = Finding { certificate: None, ..f.clone() };
+                assert!(!is_unlimited(&program, &by_words), "up to {limit}: {}", f.message);
+            }
+        }
+    }
 
     #[test]
     fn a_chosen_claim_that_no_finding_proves_is_not_called_proved() {

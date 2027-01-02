@@ -830,7 +830,8 @@ text, its variants, model and spec, and the runtime of the binary.
 
 `--assume LEMMA` (repeatable) then takes a lemma that such a record holds: the
 proof keeps it among its hypotheses, read as the claims proved together are, and
-does not prove it again. A lemma without a record is refused, so every assumed
+does not prove it again. A claim proved only up to an overflow or a panic, or
+only for some sizes, gets no record. A lemma without a record is refused, so every assumed
 lemma has a run of its own, which may itself have assumed only lemmas proved
 before it. On `retire_at_cover.dg`, `--only work --assume work_paid --assume
 owe_exact` proves in 20 s, where the three together take 50 s.

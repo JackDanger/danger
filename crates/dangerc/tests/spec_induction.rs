@@ -527,6 +527,16 @@ fn a_proof_refuses_units_taken_while_holding_some() {
 }
 
 #[test]
+fn a_lemma_that_holds_up_to_an_overflow_is_not_assumed_past_it() {
+    let fresh = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = Dir::new("until", &format!("spec S {{\n    var x: u8 = 0;\n    var s: u64 = 0;\n    var z: u64 = 0;\n    action a() {{ x += 1; s = 1; }}\n    action b() when s == 1 && x == 0 {{ z = 1; }}\n    lemma few: s == 0 || x >= 1;\n    invariant small: z == 0;\n}}\n// {fresh}\n"));
+    let (_, text) = dir.run("prove", &[]);
+    assert!(text.contains("lemma `few`: proved for runs of every length, up to the first integer overflow"), "{text}");
+    let (code, text) = dir.run("prove", &["--only", "small", "--assume", "few"]);
+    assert!(code == 4 && !text.contains("`small` is proved"), "{text}");
+}
+
+#[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";
     let text = Dir::new("saturating", model).prove(&[], 0);
