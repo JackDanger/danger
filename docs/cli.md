@@ -161,8 +161,13 @@ visited index and snapshot cache in MiB instead, and the tree of states that
 the checker's threads share takes at most half of it. On Windows, where Danger
 does not read the free memory, the budget is 256. Liveness graphs, the model,
 replay paths and compiler memory are additional. `DANGER_STATE_DISK_MB`
-optionally caps the temporary file in MiB. Set it to 0 to forbid spilling.
-The checker checks for 4 GiB of free space before each batch. If storage
+caps what the search spills, in MiB. Set it to 0 to forbid spilling. Without
+it, the cap is an eighth of the disk free in `DANGER_STATE_DIR` when the
+search first spills, so two searches on one machine cannot fill its disk
+between them. Reaching the cap gives `INCOMPLETE, the search spilled its cap
+on disk`: split the search with `--shards N`, or set a larger cap. The
+progress line every million states names the MiB spilled and the cap. The
+checker also checks for 4 GiB of free space before each batch. If storage
 is unavailable it returns `INCOMPLETE`. See [state storage](explorer.md#local-state-storage).
 
 A search that has to read older states back from disk can become slow. The

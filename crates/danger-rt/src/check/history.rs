@@ -11,7 +11,7 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const MIB: usize = 1 << 20;
@@ -137,7 +137,6 @@ pub(super) struct History {
     rows: Option<SnapshotFile>,
     rows_disabled: bool,
     directory: PathBuf,
-    limit: u64,
     reserve: u64,
     budget: Arc<SpillBudget>,
     /// The records of a search that finds its states by their trees, see `History::lean`.
@@ -147,7 +146,10 @@ pub(super) struct History {
 /// Shared disk-usage accounting across the discovery log, liveness edge graph, and spilled tree.
 pub(super) struct SpillBudget {
     dir: PathBuf,
-    limit: u64,
+    /// The cap on what the search may spill: `DANGER_STATE_DISK_MB`, or, with none, a share of the
+    /// disk free in `dir` measured once, before the first byte goes to disk.
+    limit: OnceLock<u64>,
+    defaulted: bool,
     reserve: u64,
     tree_bytes: AtomicU64,
     other_bytes: AtomicU64,
@@ -155,7 +157,34 @@ pub(super) struct SpillBudget {
 
 impl SpillBudget {
     pub(super) fn new(dir: PathBuf, limit: u64, reserve: u64) -> Self {
-        SpillBudget { dir, limit, reserve, tree_bytes: AtomicU64::new(0), other_bytes: AtomicU64::new(0) }
+        SpillBudget { dir, limit: OnceLock::from(limit), defaulted: false, reserve, tree_bytes: AtomicU64::new(0), other_bytes: AtomicU64::new(0) }
+    }
+
+    /// A budget whose cap is `1 / DEFAULT_DISK_SHARE` of the disk free in `dir` when it is first asked.
+    /// The search has spilled nothing before then, so that is the free disk at its start; a run
+    /// that never spills never measures.
+    fn share_of_free(dir: PathBuf, reserve: u64) -> Self {
+        SpillBudget { dir, limit: OnceLock::new(), defaulted: true, reserve, tree_bytes: AtomicU64::new(0), other_bytes: AtomicU64::new(0) }
+    }
+
+    pub(super) fn limit(&self) -> u64 {
+        *self.limit.get_or_init(|| available(&self.dir).map_or(u64::MAX, |free| (free / DEFAULT_DISK_SHARE).max(MIB as u64)))
+    }
+
+    /// Why a spill past the cap stops the search, naming the cap and where it came from.
+    pub(super) fn cap_error(&self) -> io::Error {
+        let mib = self.limit() / MIB as u64;
+        let whence = if self.defaulted {
+            format!("by default an eighth of the disk free in {} when the search began", self.dir.display())
+        } else {
+            "as DANGER_STATE_DISK_MB sets".to_owned()
+        };
+        io::Error::other(format!("{SPILL_CAP}: the search spilled its cap of {mib} MiB to disk, {whence}"))
+    }
+
+    /// The bytes on disk now: the discovery log, the liveness edges and the spilled tree.
+    pub(super) fn spilled(&self) -> u64 {
+        self.tree_bytes().saturating_add(self.other_bytes.load(Ordering::Relaxed))
     }
 
     pub(super) fn dir(&self) -> &Path {
@@ -176,8 +205,8 @@ impl SpillBudget {
             .load(Ordering::Relaxed)
             .checked_add(self.other_bytes.load(Ordering::Relaxed))
             .and_then(|n| n.checked_add(bytes))
-            .filter(|&n| n <= self.limit)
-            .ok_or_else(|| io::Error::other("the state index reached DANGER_STATE_DISK_MB"))?;
+            .filter(|&n| n <= self.limit())
+            .ok_or_else(|| self.cap_error())?;
         check_space(&self.dir, bytes, self.reserve)?;
         self.tree_bytes.fetch_add(bytes, Ordering::Relaxed);
         Ok(())
@@ -278,6 +307,17 @@ impl Slims {
     }
 }
 
+/// What a search may spill with no `DANGER_STATE_DISK_MB`: this fraction of the free disk. Two
+/// searches of one downstream model spilled 44 GB in six hours with no cap, into deleted files
+/// that `du` does not show.
+pub(super) const DEFAULT_DISK_SHARE: u64 = 8;
+
+/// The start of the error a search gets when it spills its cap; `Verdict::SpillCap` is told by it.
+pub(crate) const SPILL_CAP: &str = "the state index reached DANGER_STATE_DISK_MB";
+
+/// The free disk a search leaves to everything else on the machine.
+const RESERVE: u64 = 4096 * MIB as u64;
+
 fn mib(name: &str, default: u64) -> io::Result<u64> {
     match std::env::var_os(name) {
         None => Ok(default),
@@ -321,8 +361,13 @@ impl History {
         let (buckets, _, block, snapshot) = split_budget(bytes);
         let directory = std::env::var_os("DANGER_STATE_DIR").map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let limit = mib("DANGER_STATE_DISK_MB", u64::MAX)?;
-        let mut history = Self::with_settings(block, directory, limit);
+        let mut history = match std::env::var_os("DANGER_STATE_DISK_MB") {
+            Some(_) => Self::with_settings(block, directory, mib("DANGER_STATE_DISK_MB", u64::MAX)?),
+            None => {
+                let budget = SpillBudget::share_of_free(directory.clone(), RESERVE);
+                Self::with_budget(block, directory, budget)
+            }
+        };
         history.buckets = buckets;
         history.snapshot_bytes = snapshot;
         if std::env::var_os("DANGER_STATE_MEMORY_MB").is_none() {
@@ -332,15 +377,21 @@ impl History {
     }
 
     pub(super) fn with_settings(block: usize, directory: PathBuf, limit: u64) -> Self {
-        Self::with_settings_reserve(block, directory, limit, 4096 * MIB as u64)
+        Self::with_settings_reserve(block, directory, limit, RESERVE)
     }
 
     fn with_settings_reserve(block: usize, directory: PathBuf, limit: u64, reserve: u64) -> Self {
-        let budget = Arc::new(SpillBudget::new(directory.clone(), limit, reserve));
+        Self::with_budget(block, directory.clone(), SpillBudget::new(directory, limit, reserve))
+    }
+
+    fn with_budget(block: usize, directory: PathBuf, budget: SpillBudget) -> Self {
+        let rows_disabled = budget.limit.get() == Some(&0);
+        let reserve = budget.reserve;
+        let budget = Arc::new(budget);
         Self {
             heads: vec![Bucket::EMPTY; block.min(1024)],
             previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32, may_take: |_| false, reading: Cell::default(),
-            disk: None, graph_bytes: 0, rows: None, rows_disabled: limit == 0, directory, limit, reserve, budget,
+            disk: None, graph_bytes: 0, rows: None, rows_disabled, directory, reserve, budget,
             lean: None,
         }
     }
@@ -398,6 +449,13 @@ impl History {
             Some(lean) => lean.len(),
             None => self.spilled + self.previous.len() + self.current.len(),
         }
+    }
+
+    /// The bytes this search keeps on disk (the discovery log, liveness edges, spilled tree and
+    /// archived rows), and its cap once it has been measured.
+    pub fn disk_bytes(&self) -> (u64, Option<u64>) {
+        let rows = self.rows.as_ref().map_or(0, |r| r.bytes);
+        (self.budget.spilled().saturating_add(rows), self.budget.limit.get().copied())
     }
 
     /// How many discovery records live in the state file, not in memory.
@@ -542,7 +600,7 @@ impl History {
         let prior = self.rows.as_ref().map_or(0, |r| r.bytes);
         let through = prior.checked_add(bytes as u64)?;
         let log_bytes = (self.spilled as u64).checked_mul(RECORD_BYTES as u64)?;
-        if count == 0 || through.checked_add(log_bytes)?.checked_add(self.graph_bytes)?.checked_add(self.budget.tree_bytes())? > self.limit {
+        if count == 0 || through.checked_add(log_bytes)?.checked_add(self.graph_bytes)?.checked_add(self.budget.tree_bytes())? > self.budget.limit() {
             return None;
         }
         check_space(&self.directory, bytes as u64, self.reserve).ok()?;
@@ -585,9 +643,9 @@ impl History {
             .and_then(|n| n.checked_add(self.graph_bytes))
             .and_then(|n| n.checked_add(self.budget.tree_bytes()))
             .and_then(|n| n.checked_add(bytes))
-            .filter(|&n| n <= self.limit)
-            .ok_or_else(|| io::Error::other("the state index reached DANGER_STATE_DISK_MB"))?;
-        if self.rows.as_ref().is_some_and(|r| through > self.limit.saturating_sub(r.bytes)) {
+            .filter(|&n| n <= self.budget.limit())
+            .ok_or_else(|| self.budget.cap_error())?;
+        if self.rows.as_ref().is_some_and(|r| through > self.budget.limit().saturating_sub(r.bytes)) {
             self.discard_rows();
         }
         if let Err(err) = check_space(&self.directory, bytes, self.reserve) {
@@ -829,6 +887,31 @@ mod tests {
         assert_eq!(log.find(1, 2, |id| Ok(id == 0))?, None);
         assert!(log.push(1, 1, 15, 1, 0).is_err());
         assert_eq!(log.len(), 16);
+        Ok(())
+    }
+
+    /// With no DANGER_STATE_DISK_MB a search may spill an eighth of the disk free when it first
+    /// spills, and no more: past that it stops with the error that names the cap.
+    #[test]
+    fn the_default_spill_cap_is_a_share_of_the_free_disk() -> io::Result<()> {
+        let dir = std::env::temp_dir();
+        let free = available(&dir)?;
+        let mut log = History::with_budget(16, dir.clone(), SpillBudget::share_of_free(dir, MIB as u64));
+        assert_eq!(log.disk_bytes(), (0, None), "nothing is measured before the first spill");
+        for id in 0usize..200 {
+            log.push(id as u64, id as u64, id.wrapping_sub(1), 0, id)?;
+        }
+        let (spilled, cap) = log.disk_bytes();
+        assert!(spilled > 0);
+        let cap = cap.expect("measured at the first spill");
+        // The disk is shared with other work, so allow it to move by a quarter while we measure.
+        let share = free / DEFAULT_DISK_SHARE;
+        assert!(cap >= MIB as u64 && cap.abs_diff(share) <= share / 4 + MIB as u64, "{cap} of {free}");
+        // A budget whose cap is what has been spilled refuses the next block with the cap's error.
+        Arc::get_mut(&mut log.budget).expect("one owner").limit = OnceLock::from(spilled);
+        let err = (0..200usize).try_for_each(|id| log.push(1000 + id as u64, id as u64, id, 0, id).map(drop)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.starts_with(SPILL_CAP) && msg.contains("an eighth of the disk free"), "{msg}");
         Ok(())
     }
 

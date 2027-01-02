@@ -720,6 +720,8 @@ pub(crate) enum Verdict {
     Incomplete,
     StepLimit,
     Storage,
+    /// The search spilled its cap on disk: `DANGER_STATE_DISK_MB`, or a share of the free disk.
+    SpillCap,
     NotRobust,
     /// A step depends on something that is not in the model's state.
     Hidden,
@@ -743,10 +745,7 @@ pub fn check<M: Model>(name: &str, options: Options) {
     let (verdict, why) = match &options.trace {
         Some(path) => crate::trace::replay_trace::<M>(name, path, &options),
         None => {
-            let unavailable = |error: io::Error| {
-                println!("State storage unavailable: {error}");
-                Verdict::Storage
-            };
+            let unavailable = |error: io::Error| storage_verdict(&error);
             let (verdict, found, states) = match History::new() {
                 Err(error) => (unavailable(error), Found::default(), 0),
                 Ok(history) => {
@@ -806,6 +805,17 @@ pub fn check<M: Model>(name: &str, options: Options) {
     conclude(&verdict, why, started)
 }
 
+/// The verdict of a search that stopped on an error of its state storage.
+fn storage_verdict(error: &io::Error) -> Verdict {
+    if error.to_string().starts_with(history::SPILL_CAP) {
+        println!("Spill cap reached: {error}");
+        Verdict::SpillCap
+    } else {
+        println!("State storage unavailable: {error}");
+        Verdict::Storage
+    }
+}
+
 /// Prints the verdict and ends the process with its code.
 #[inline(never)]
 fn conclude(verdict: &Verdict, why: Option<String>, started: Instant) -> ! {
@@ -846,6 +856,11 @@ fn conclude(verdict: &Verdict, why: Option<String>, started: Instant) -> ! {
             "INCOMPLETE, state storage unavailable",
             2,
             "No verdict. Check free space or set DANGER_STATE_DIR to a larger scratch volume. DANGER_STATE_MEMORY_MB controls the in-memory index.",
+        ),
+        Verdict::SpillCap => (
+            "INCOMPLETE, the search spilled its cap on disk",
+            2,
+            "No verdict. Split the search with `--shards N`, set DANGER_STATE_DISK_MB to a larger cap, or shrink the values in the file's `model { .. }` block.",
         ),
         Verdict::NotRobust => (
             "REFUSED, the program may have behaviors that are not sequentially consistent",
@@ -908,6 +923,10 @@ fn settle(
         Verdict::SlowStorage => (
             format!("the search stopped after {states} states, when reading older ones back from disk had taken over a minute and most of the time"),
             "lower the values in the `model { .. }` block, or check again with --allow-slow-storage".to_owned(),
+        ),
+        Verdict::SpillCap => (
+            format!("the search stopped after {states} states, when what it spilled to disk reached its cap (DANGER_STATE_DISK_MB, by default an eighth of the free disk when the search began)"),
+            "check again with --shards N, or with DANGER_STATE_DISK_MB set to a larger cap in MiB".to_owned(),
         ),
         Verdict::Storage => (
             "the search ran out of room for its states".to_owned(),
@@ -2651,10 +2670,7 @@ impl<M: Model> Explorer<M> {
             return end;
         }
         // What came after the failure takes nothing from it.
-        self.found.get_mut().end = Some(end.unwrap_or_else(|error| {
-            println!("State storage unavailable: {error}");
-            Verdict::Storage
-        }));
+        self.found.get_mut().end = Some(end.unwrap_or_else(|error| storage_verdict(&error)));
         Ok(Verdict::Fail)
     }
 
@@ -3014,7 +3030,7 @@ impl<M: Model> Explorer<M> {
                                 }
                                 if self.history.len().is_multiple_of(1_000_000) {
                                     tree_read = None;
-                                    words::progress(&self.name, self.history.len(), self.history.len() - cursor, self.kept_bytes(), show_progress);
+                                    words::progress(&self.name, self.history.len(), self.history.len() - cursor, self.kept_bytes(), self.history.disk_bytes(), show_progress);
                                 }
                                 id
                             }

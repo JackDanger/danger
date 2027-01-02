@@ -145,12 +145,18 @@ pub fn covered(states: usize, transitions: u64, failed: bool, cut: u64) {
 }
 
 #[inline(never)]
-pub fn progress(name: &str, states: usize, frontier: usize, (log, tree, index): (usize, usize, usize), line: bool) {
+pub fn progress(name: &str, states: usize, frontier: usize, (log, tree, index): (usize, usize, usize), (spilled, cap): (u64, Option<u64>), line: bool) {
+    let mib = |bytes: u64| bytes / (1 << 20);
+    let disk = match (spilled, cap) {
+        (0, _) => String::new(),
+        (n, Some(cap)) if cap != u64::MAX => format!(", {} MiB spilled to disk of a {} MiB cap", mib(n), mib(cap)),
+        (n, _) => format!(", {} MiB spilled to disk", mib(n)),
+    };
     if line {
-        eprint!("\r\x1b[2K  Checking {name}  •  {states} states");
+        eprint!("\r\x1b[2K  Checking {name}  •  {states} states{disk}");
     } else {
         let per = |bytes: usize| bytes / states.max(1);
-        println!("  {states} states, {frontier} in the frontier, {} bytes a state kept (log {}, tree {}, index {})", per(log + tree + index), per(log), per(tree), per(index));
+        println!("  {states} states, {frontier} in the frontier, {} bytes a state kept (log {}, tree {}, index {}){disk}", per(log + tree + index), per(log), per(tree), per(index));
     }
 }
 

@@ -394,10 +394,10 @@ impl Search<'_, '_> {
         if given < words.len() {
             let mut left: Vec<&Edge> = sample.edges.iter().collect();
             let mut levels = Vec::new();
-            for w in given..words.len() {
+            for (w, word) in words.iter().enumerate().skip(given) {
                 let mut lowers = falls(&sample, &left, w, None).into_iter();
                 left.retain(|_| lowers.next() == Some(false));
-                levels.push(Level::Word(words[w].word, None));
+                levels.push(Level::Word(word.word, None));
             }
             let mut why = "in small instances no helper is seen to lower the given measure".to_owned();
             for size in 0..=2 {

@@ -401,7 +401,9 @@ Exit codes of check and test for models
 For large local models, older state records spill to temporary storage
 once memory runs short. DANGER_STATE_DIR chooses the directory.
 DANGER_STATE_MEMORY_MB sets a fixed index and snapshot budget instead.
-DANGER_STATE_DISK_MB limits scratch space. Use 0 to stop before spilling.
+DANGER_STATE_DISK_MB caps scratch space in MiB; use 0 to stop before
+spilling. Without it the cap is an eighth of the disk free at the first
+spill, and reaching it gives INCOMPLETE: use --shards N or a larger cap.
 
 The MIR explorer prints its report only when a run ends: a model that
 draws many states keeps it minutes without a word on stdout (peterson.dg

@@ -191,12 +191,10 @@ Where one does not hold yet, the gap is a request below.
 - **Cells in inline callbacks, and param overrides in C++.** A guarded transition in a `callback` fired
   inline under the mutex is refused (the check reads the callback's own text), and a param a cell reads is
   emitted at its declared value, not a `model { }` override. Done when both follow the model.
-- **A default bound on what a search may spill to disk.** With no `DANGER_STATE_DISK_MB`, two searches of
-  one downstream host model spilled 44 GB between them in 5 to 7 hours. The files were deleted but still
-  open, so `du` didn't show them, and the machine's free disk fell from 66 GB to 25 GB. The only check is
-  4 GiB free before each batch, and that is shared by every search on the machine. Done when the default
-  cap is a share of the free disk taken when the search starts (for example an eighth), reaching it gives
-  `INCOMPLETE` and says to use `--shards` or a larger cap, and `still running` lines report the bytes spilled.
+- **One spill cap for every shard of a search.** With no `DANGER_STATE_DISK_MB` each search may spill an
+  eighth of the disk free at its first spill (`check/history.rs`), but each of `--shards N`'s processes
+  measures its own, so N shards may together take far more. Not measured. Done when the shards of one
+  search share one cap, and the MIR explorer's `still running` beat also names the bytes it keeps.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
