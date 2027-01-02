@@ -362,6 +362,14 @@ lanes that jobs take (`*lanes <= LANES`), is proved for every `T` with no lemma 
 count, as any process set does (formal-induction.md). A `submit` that must not be rejected asserts it
 in the step that queues the job, so a `panic` left open shows the queue as the submit found it.
 
+The threads that run jobs, tasks and callbacks are daemons: one that waits for its next job for ever is no
+deadlock. One that waits for ever in the middle of a job is. A model in which a job, a task or a callback
+waits (`wait` without a timeout, `join`, `deactivate`, `lock .. until`, `load .. until`) gets the process
+`__jobs_end`, which waits for all of them to end, and steps only where nothing else can. So a job that
+joins its own pool, or one that waits for a job behind it in the queue, is a `deadlock` that names
+`__jobs_end`, for `danger check` and for `danger prove`. The lock ranks do not settle `deadlock` for such a
+model, since no rank orders a wait for a condition: the prover looks for an induction.
+
 ## Callbacks from a foreign thread
 
 `events NAME capacity C;` is a thread that the model does not own, such as Keeper's event thread.

@@ -461,6 +461,10 @@ fn waits(program: &Program, proc: &crate::ast::Proc, body: &[Stmt], mut held: us
             // armed or has been woken, and the clock, an idle daemon that holds nothing but the host's
             // leaf, ticks whenever no other thread can step: such a thread is never in a stuck set.
             StmtKind::Lock { guard, lock, until: Some(_), .. } if lock == "__host" && (guard.starts_with("__hb_") || guard == "__hs" || guard == "__hq") => {}
+            // `__jobs_end` of the host, which is there only when a job, a task or a callback waits for a condition.
+            StmtKind::Lock { guard, lock, until: Some(_), .. } if lock == "__host" && guard == "__he" => {
+                return Err((st.line, "a job, a task or a callback waits for a condition (`wait`, `join`, `deactivate`, `until`), which no rank orders, and it must end".into()));
+            }
             StmtKind::Lock { guard, lock, until: Some(_), .. } if !guard.starts_with(ACQUIRE) => {
                 let what = if spec(lock) { "an effect that `waits`" } else { "a `lock .. until`" };
                 if !proc.daemon {

@@ -581,3 +581,39 @@ fn a_lost_wakeup_is_seen_beside_a_process_that_never_stops() {
         }
     }
 }
+
+#[test]
+fn a_job_a_task_or_a_callback_that_never_ends_is_a_deadlock() {
+    // The threads that run them are daemons, and a daemon that waits for ever was no deadlock, also in
+    // the middle of a job.
+    let stuck = [
+        ("job_joins_its_pool.dg", "pool work threads 1 queue 1;\nshared merged: bool = false;\njob merge on work { join work; store merged = true; }\nproc statement { submit merge(); }\n"),
+        (
+            "pool_starved.dg",
+            "pool work threads 1 queue 1;\nshared m: Mutex<bool> level 5 = false;\ncondvar c;\njob merge on work { lock g = m { wait c until *g; } }\njob tell on work { lock g = m { *g = true; } notify_all c; }\nproc s { submit merge(); let ok: bool = submit tell(); }\n",
+        ),
+        ("task_joins.dg", "pool work threads 1 queue 1;\nshared done: u64 = 0;\njob wait_t on work { deactivate t; store done = 1; }\ntask t { join work; }\nproc s { schedule t; submit wait_t(); }\n"),
+        ("callback_waits.dg", "events keeper capacity 2;\nshared m: Mutex<bool> level 5 = false;\ncallback watch on keeper { lock g = m until *g { } }\nproc s { fire watch; }\n"),
+        ("job_calls_a_wait.dg", "pool work threads 1 queue 1;\nshared ready: u64 = 0;\nfn until_ready() { let r = load ready until |r| r == 1; }\njob part on work { until_ready(); }\nproc s { submit part(); }\n"),
+    ];
+    for (name, source) in stuck {
+        let file = scratch(name, &format!("{source}shared zero: u64 = 0;\ninvariant kept: zero == 0;\n"));
+        let (code, text) = run(&["check", file.to_str().unwrap()]);
+        assert_eq!(code, 1, "{name}: {text}");
+        assert!(text.contains("DEADLOCK"), "{name}: {text}");
+        let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+        assert_ne!(code, 0, "{name}: {text}");
+        assert!(!text.contains("`deadlock`: proved") && !text.contains("no set of processes waits"), "{name}: {text}");
+    }
+    // A worker that waits for its next job, and jobs that end, are no deadlock.
+    let ends = [
+        ("pool_serves.dg", "pool work threads 2 queue 1;\nshared m: Mutex<bool> level 5 = false;\ncondvar c;\njob merge on work { lock g = m { wait c until *g; } }\nproc s { submit merge(); lock g = m { *g = true; } notify_all c; }\n"),
+        ("callback_ends.dg", "events keeper capacity 2;\nshared m: Mutex<bool> level 5 = false;\ncallback watch on keeper { lock g = m until *g { } }\nproc s { fire watch; lock g = m { *g = true; } fire watch; }\n"),
+        ("job_gets_units.dg", "pool work threads 2 queue 2;\nshared lanes: Semaphore level 4 = 1;\njob part on work { acquire lanes { } }\nproc s { submit part(); submit part(); }\n"),
+    ];
+    for (name, source) in ends {
+        let file = scratch(name, source);
+        let (code, text) = run(&["check", file.to_str().unwrap()]);
+        assert_eq!(code, 0, "{name}: {text}");
+    }
+}

@@ -18,8 +18,8 @@
 //! `let ok = submit JOB(e);`, `join POOL;`, `fire CB(e) [inline];`, `acquire S(K) for D { .. } else
 //! { .. }`, and `__dg_busy E ID for T;`, the ticks of a `blocking for D` call (src/parser/effects.rs).
 //! The guard of a wait on `__host` says to `sema` what it waits for: `__hs` the clock, `__hb_E` an
-//! effect's ticks, `__hq` a timed acquire, `__hj_POOL` a join, `__hw` a worker's next job, `__h`
-//! anything else. In claims: `T.scheduled()`,
+//! effect's ticks, `__hq` a timed acquire, `__hj_POOL` a join, `__hw` a worker's next job,
+//! `__he` the end of every job, `__h` anything else. In claims: `T.scheduled()`,
 //! `T.running()`, `T.active()`, `CV.waiters()`, `POOL.free()`, `POOL.queued()`, `POOL.busy()`,
 //! `EVENTS.queued()`.
 //!
@@ -113,6 +113,8 @@ struct Host {
     passed: std::cell::Cell<usize>,
     /// The functions that take a step of their own, so that no claim can call them.
     stepping: std::collections::BTreeSet<String>,
+    /// The functions whose bodies wait for a condition.
+    waiting: std::collections::BTreeSet<String>,
 }
 
 fn deeper(t: &Token) -> i32 {
@@ -259,6 +261,26 @@ impl Host {
         self.jobs.iter().any(|j| j.pool == self.pools[pool].name)
     }
 
+    /// Whether `body` waits for a condition that may never come. A lock counts as a wait where it is
+    /// taken, the clock ticks, and a semaphore's units come back, since no thread that holds some may wait
+    /// for a condition.
+    fn waits(&self, body: &[Token], nested: usize) -> bool {
+        body.iter().enumerate().any(|(k, t)| {
+            let next = body.get(k + 1);
+            let names = |found: fn(&Host, &str) -> Option<usize>| next.and_then(|n| found(self, &n.text));
+            let start = is_stmt_start(body, k);
+            if t.is("until") {
+                // `wait CV until COND for D` ends with the clock.
+                let timed = k >= 2 && self.cv(&body[if body[k - 1].is("once") { k - 2 } else { k - 1 }].text).is_some() && next_at_depth(body, k, &["for", ";"]).is_some_and(|e| body[e].is("for"));
+                return !timed;
+            }
+            t.is("receive")
+                || start && (t.is("join") && names(Host::pool).is_some() || t.is("deactivate") && names(Host::task).is_some())
+                || start && nested <= 16 && t.is("fire") && names(Host::callback).is_some_and(|c| self.waits(&self.callbacks[c].body, nested + 1))
+                || next.is_some_and(|n| n.is("(")) && self.waiting.contains(&t.text)
+        })
+    }
+
     /// The condition of a `wait` as a claim reads it: each `load x` is `x`. None when it does more than read.
     fn claimed(&self, cond: &[Token]) -> Option<Tokens> {
         const STEPS: [&str; 10] = ["store", "swap", "fetch", "cas", "cas_weak", "fence", "choose", "lock", "until", "me"];
@@ -277,6 +299,18 @@ impl Host {
             k += 1;
         }
         Some(out)
+    }
+
+    /// Whether some callback of an events thread waits.
+    fn callbacks_wait(&self, events: &Events) -> bool {
+        self.callbacks.iter().any(|c| c.events == events.name && self.waits(&c.body, 0))
+    }
+
+    /// The word that says whether events thread `e` is in a callback: after all others, and only for
+    /// a thread whose callbacks wait.
+    fn callback_word(&self, e: usize) -> String {
+        let before = self.events[..e].iter().filter(|o| self.callbacks_wait(o)).count();
+        format!("({} + {before})", self.events_word(self.events.len()))
     }
 
     fn needs_clock(&self) -> bool {
@@ -358,7 +392,11 @@ impl Host {
     }
 
     fn len(&self) -> String {
-        self.events_word(self.events.len())
+        let all = self.events_word(self.events.len());
+        match self.events.iter().filter(|e| self.callbacks_wait(e)).count() {
+            0 => all,
+            marked => format!("({all} + {marked})"),
+        }
     }
 
     /// The word of the user thread `proc NAME[i in LO..HI]` (the `passed`-th set) at index `i`.
@@ -560,6 +598,9 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
             let Some(name) = tokens.get(k + 1).filter(|n| t.is("fn") && n.is_ident()) else { continue };
             let Some(open) = next_at_depth(tokens, k, &["{", ";"]).filter(|&o| tokens[o].is("{")) else { continue };
             let body = &tokens[open + 1..close_of(tokens, open).unwrap_or(tokens.len())];
+            if host.waits(body, 0) {
+                more |= host.waiting.insert(name.text.clone());
+            }
             if body.iter().any(|t| t.is("load")) || host.claimed(body).is_none() {
                 more |= host.stepping.insert(name.text.clone());
             }
@@ -1130,6 +1171,30 @@ impl Host {
         Ok(out)
     }
 
+    /// The process that waits for every job, task and callback to end, when one of them waits itself.
+    /// The threads that run them are daemons, which may wait for ever, but only for their next
+    /// job. This process is no daemon, and it steps only where no other process can and no thread is in the
+    /// middle of one. So a run that stops with a job in the middle is a deadlock.
+    fn jobs_end(&self) -> String {
+        let mut idle = Vec::new();
+        for (k, _) in self.tasks.iter().enumerate().filter(|(_, t)| self.waits(&t.body, 0)) {
+            idle.push(format!("(__he[{}] & 4) == 0", self.task_word(k)));
+        }
+        for (p, _) in self.pools.iter().enumerate().filter(|(_, p)| self.jobs.iter().any(|j| j.pool == p.name && self.waits(&j.body, 0))) {
+            idle.push(format!("__he[{} + 1] == 0", self.pool_word(p)));
+        }
+        for (e, _) in self.events.iter().enumerate().filter(|(_, e)| self.callbacks_wait(e)) {
+            idle.push(format!("__he[{}] == 0", self.callback_word(e)));
+        }
+        if idle.is_empty() {
+            return String::new();
+        }
+        if self.needs_clock() {
+            idle.push(format!("!__host_ready(&*__he, {}, {}, danger_rt::quiet())", self.threads(), self.tasks.len()));
+        }
+        format!("#[model] proc __jobs_end idle {{ lock __he = __host until danger_rt::quiet() && {} {{ }} }}\n", idle.join(" && "))
+    }
+
     /// The items that the host statements use.
     fn items(&self) -> Result<Tokens> {
         use std::fmt::Write;
@@ -1174,6 +1239,7 @@ impl Host {
                 writeln!(s, "aux __bs_{0}: bool = false;\ncover {0}_backstop: __bs_{0};", cv.name).unwrap();
             }
         }
+        s.push_str(&self.jobs_end());
         let mut out = toks(&s, line);
         let clock = usize::from(self.needs_clock());
         for (k, task) in self.tasks.iter().enumerate() {
@@ -1252,13 +1318,18 @@ impl Host {
             let w = self.events_word(e);
             self.me.replace(self.host_word(&format!("{}", clock + self.tasks.len() + e)));
             let cap = text(&events.capacity);
+            let (begin, end) = if self.callbacks_wait(events) {
+                (format!(" __h[{}] = 1;", self.callback_word(e)), format!("lock __h = __host {{ __h[{}] = 0; }}", self.callback_word(e)))
+            } else {
+                (String::new(), String::new())
+            };
             let (high, take, arg) = match self.wide_callbacks(e) {
                 true => ("let mut __high: u64 = 0; ", format!("__high = __host_take_high(&mut *__h, {w}, ({cap}) as u64); "), "(__event >> 8) | (__high << 56)"),
                 false => ("", String::new(), "__event >> 8"),
             };
             out.extend(toks(
                 &format!(
-                    "proc {} daemon {{ loop {{ let mut __event: u64 = 0; {high}lock __h = __host until (__h[{w}] & 4294967295) != 0 {{ {take}__event = __host_pop(&mut *__h, {w}, ({cap}) as u64); }} let __arg: u64 = {arg};",
+                    "proc {} daemon {{ loop {{ let mut __event: u64 = 0; {high}lock __h = __host until (__h[{w}] & 4294967295) != 0 {{ {take}__event = __host_pop(&mut *__h, {w}, ({cap}) as u64);{begin} }} let __arg: u64 = {arg};",
                     events.name
                 ),
                 events.line,
@@ -1274,7 +1345,7 @@ impl Host {
                 out.extend(self.rewrite(&cb.body, 0)?);
                 out.extend(toks("}", cb.line));
             }
-            out.extend(toks("} }", events.line));
+            out.extend(toks(&format!("{end} }} }}"), events.line));
         }
         Ok(out)
     }
