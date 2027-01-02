@@ -61,6 +61,15 @@ pub(super) struct Module {
     pub semaphore: Option<String>,
     /// `user NAME lane(K) blocked(B);`: code outside a plan that holds up to K shared lanes.
     pub users: BTreeMap<String, User>,
+    /// `ensures NAME on return of VALUE { runs OTHER };`: each statement of VALUE owes a statement of
+    /// OTHER that begins and ends inside it, which `--shared` judges.
+    pub ensures: BTreeMap<String, Ensures>,
+}
+
+#[derive(Clone)]
+pub(super) struct Ensures {
+    pub value: String,
+    pub runs: String,
 }
 
 #[derive(Clone, Copy)]
@@ -524,6 +533,20 @@ impl<'a> Parser<'a> {
                 let lanes = self.field("lane")?;
                 let blocked = self.field("blocked")?;
                 self.insert(&mut m.users, name, User { lanes, blocked })?;
+            } else if self.take("ensures") {
+                let name = self.name()?;
+                for t in ["on", "return", "of"] {
+                    self.need(t)?;
+                }
+                let value = self.name()?;
+                self.need("{")?;
+                self.need("runs")?;
+                let runs = self.name()?;
+                self.need("}")?;
+                if runs == value {
+                    return self.fail("a statement cannot run itself inside itself: name another value or user");
+                }
+                self.insert(&mut m.ensures, name, Ensures { value, runs })?;
             } else if self.take("gate") {
                 let value = self.name()?;
                 self.need("checks")?;

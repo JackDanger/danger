@@ -1210,6 +1210,16 @@ fn statements_share_one_set_of_lanes() {
     t.run(&[], 4, "user `insert` needs 0 < lane <= capacity(3)");
     t.write("executor.dg", &executor.replace("    share lane capacity(3) pool(3);\n", ""));
     t.run(&[], 4, "no `share lane`");
+    // Each `install` owes an `insert` inside it: `s` has `i`, and `t` began after `i` did.
+    let owes = "    ensures syncs on return of install { runs insert };\n";
+    t.write("joint", &joint);
+    t.write("executor.dg", &executor.replace("    share lane", &format!("{owes}    share lane")));
+    let out = t.run(&["--shared", "joint"], 1, "ensures syncs: statement t of install returns, and no statement of insert began and ended inside it");
+    assert!(out.contains(r#""ensures":[{"name":"syncs","value":"install","runs":"insert","returned":2,"kept":1}]"#), "{out}");
+    t.write("executor.dg", &executor.replace("    share lane", &format!("{}    share lane", owes.replace("runs insert", "runs delete"))));
+    t.run(&["--shared", "joint"], 4, "ensures syncs: `delete` is not a held plan value or a user");
+    t.write("executor.dg", &executor.replace("    share lane", &format!("{}    share lane", owes.replace("runs insert", "runs install"))));
+    t.run(&[], 4, "a statement cannot run itself inside itself");
     t.write("executor.dg", EXECUTOR);
     assert!(!t.run(&[], 0, "pass").contains(r#""share""#));
     t.run(&["--shared", "joint"], 4, "needs a `share lane`");

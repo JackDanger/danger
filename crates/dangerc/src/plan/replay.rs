@@ -169,14 +169,27 @@ impl Open {
 
 /// Replay the interleaved statements of `text` together: each against its own plan, as
 /// `--trace` does, and all of them against the `capacity` lanes they share. Returns the
-/// `trace` object of the share report.
+/// `trace` object of the share report, and each `ensures` that a statement returned without.
 pub(super) fn shared(
     holders: &std::collections::BTreeMap<String, Holder>,
     capacity: u64,
+    ensures: &std::collections::BTreeMap<String, super::parse::Ensures>,
     file: &str,
     text: &str,
-) -> Result<String> {
+) -> Result<(String, Vec<String>)> {
+    for (name, e) in ensures {
+        for v in [&e.value, &e.runs] {
+            if !holders.contains_key(v) {
+                return Err(format!("ensures {name}: `{v}` is not a held plan value or a user of the shared lanes"));
+            }
+        }
+    }
     let mut open: std::collections::BTreeMap<&str, Open> = std::collections::BTreeMap::new();
+    // Each open statement: its value, when it began, and the `ensures` it still owes.
+    let mut began: std::collections::BTreeMap<&str, (&str, usize, BTreeSet<&str>)> = std::collections::BTreeMap::new();
+    let mut broken = Vec::new();
+    // For each `ensures`: the statements that returned, and those that kept it.
+    let mut counts: std::collections::BTreeMap<&str, (usize, usize)> = ensures.keys().map(|k| (k.as_str(), (0, 0))).collect();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut statements = Vec::new();
     let (mut max_held, mut max_blocked, mut max_open) = (0u64, 0u128, 0usize);
@@ -191,6 +204,8 @@ pub(super) fn shared(
                     return Err(at(format!("invalid or repeated statement {sid}")));
                 }
                 statements.push(format!(r#"{{"statement":{},"value":{}}}"#, q(sid), q(value)));
+                let owed = ensures.iter().filter(|(_, e)| e.value == value).map(|(k, _)| k.as_str()).collect();
+                began.insert(sid, (value, line_no, owed));
                 open.insert(
                     sid,
                     match holder {
@@ -208,6 +223,22 @@ pub(super) fn shared(
                 };
                 if !done {
                     return Err(at(format!("statement {sid}: incomplete statement")));
+                }
+                let (value, start, owed) = began.remove(sid).expect("an open statement began");
+                // A statement of OTHER that began after one of VALUE and ends before it is what that one owed.
+                for name in ensures.iter().filter(|(_, e)| e.runs == value).map(|(k, _)| k) {
+                    for owes in began.values_mut().filter(|(_, since, _)| *since < start).map(|(_, _, o)| o) {
+                        owes.remove(name.as_str());
+                    }
+                }
+                for name in ensures.iter().filter(|(_, e)| e.value == value).map(|(k, _)| k.as_str()) {
+                    let count = counts.get_mut(name).expect("counted");
+                    count.0 += 1;
+                    if owed.contains(name) {
+                        broken.push(format!("{file}:{line_no}: ensures {name}: statement {sid} of {value} returns, and no statement of {} began and ended inside it", ensures[name].runs));
+                    } else {
+                        count.1 += 1;
+                    }
                 }
             }
             [sid, ..] => {
@@ -243,9 +274,17 @@ pub(super) fn shared(
     if statements.is_empty() {
         return Err(format!("{file}:1: no statements"));
     }
-    Ok(format!(
-        r#"{{"statements":[{}],"concurrent":{max_open},"max_held":{max_held},"max_blocked":{max_blocked}}}"#,
-        statements.join(",")
+    let kept: Vec<String> = counts
+        .iter()
+        .map(|(name, (returned, kept))| format!(r#"{{"name":{},"value":{},"runs":{},"returned":{returned},"kept":{kept}}}"#, q(name), q(&ensures[*name].value), q(&ensures[*name].runs)))
+        .collect();
+    Ok((
+        format!(
+            r#"{{"statements":[{}],"concurrent":{max_open},"max_held":{max_held},"max_blocked":{max_blocked},"ensures":[{}]}}"#,
+            statements.join(","),
+            kept.join(",")
+        ),
+        broken,
     ))
 }
 

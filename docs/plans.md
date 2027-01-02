@@ -312,6 +312,21 @@ reports the statements, how many were open at once (`concurrent`), and the most 
 (`max_held`) and pool threads (`max_blocked`) held at one point. A trace of one
 statement alone is still checked by `--trace`, as if it had the lanes to itself.
 
+A statement that ends has run all of its own DAG, so what it can still owe is another
+statement: a DETACH owes its own sync. The executor says so with
+
+```rust
+ensures synced on return of detach { runs sync };
+```
+
+where `detach` and `sync` are held values or users of the shared lanes. Under `--shared`,
+each statement of `detach` must see a statement of `sync` begin after it began and end
+before it ends; one that ends without is a failure of the `share` object, `ensures synced:
+statement S of detach returns, and no statement of sync began and ended inside it`, with
+its line, and exits 1. The `trace` object counts, for each `ensures`, the statements that
+returned (`returned`) and those that kept it (`kept`). A name that is no held value or user
+is a protocol error (exit 4).
+
 In the generated runtime each handle admits as if it had `capacity` lanes to itself,
 until the host says otherwise. Under the host lock, before each `next` or `dispatch`,
 call `danger_plan_share(handle, others)` with the lanes that other handles and users

@@ -238,7 +238,7 @@ impl Module {
     /// Every statement and user takes its lanes from the one shared set, so at most `capacity`
     /// are held at once however many statements run, and each blocks at most the largest
     /// `blocked` of the pool's threads.
-    fn share(&self, trace: Option<String>) -> Option<(String, bool)> {
+    fn share(&self, trace: Option<String>, broken: Vec<String>) -> Option<(String, bool)> {
         let share = self.share?;
         let mut holders = Vec::new();
         let mut blocked = 0u64;
@@ -260,6 +260,7 @@ impl Module {
                 share.capacity, share.pool
             ));
         }
+        failures.extend(broken);
         let ok = failures.is_empty();
         Some((
             format!(
@@ -593,11 +594,12 @@ pub(crate) fn run(options: &[OsString]) -> Result<ExitCode, String> {
     let shared_trace = match &shared {
         Some((path, text)) => {
             let share = m.share.ok_or("--shared needs a `share lane` in the executor")?;
-            Some(replay::shared(&m.holders()?, share.capacity, path, text)?)
+            Some(replay::shared(&m.holders()?, share.capacity, &m.ensures, path, text)?)
         }
         None => None,
     };
-    let (share_json, share_ok) = m.share(shared_trace).unwrap_or_default();
+    let (shared_trace, broken) = shared_trace.map_or((None, Vec::new()), |(t, b)| (Some(t), b));
+    let (share_json, share_ok) = m.share(shared_trace, broken).unwrap_or_default();
     let share_ok = share_ok || share_json.is_empty();
     pass &= share_ok;
     if emit {
