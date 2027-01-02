@@ -220,8 +220,62 @@ impl Session {
         facts_text: &str,
         as_rust: bool,
     ) -> Result<Object, Errors> {
-        if facts_text == "mode abort\n" {
-            return self.object(pool);
+        if facts_text.trim_start().starts_with("mode abort") {
+            let obj = self.object(pool)?;
+            let mut facts = unwind::UnwindFacts::new(as_rust);
+            if facts.parse_crate(facts_text, as_rust).is_ok()
+                && (!facts.drops().is_empty() || !facts.droppers().is_empty())
+            {
+                let mut type_drops = Vec::new();
+                for (&type_id, droppable) in facts.drops() {
+                    let dropper = facts
+                        .dropper_of(type_id)
+                        .map(|(impl_id, taken)| (*impl_id, None, taken.clone()));
+                    type_drops.push(unwind::TypeDropFact {
+                        type_id,
+                        droppable: droppable.clone(),
+                        dropper,
+                    });
+                }
+                for (&type_id, (impl_id, taken)) in facts.droppers() {
+                    if facts.drop_of(type_id).is_none() {
+                        type_drops.push(unwind::TypeDropFact {
+                            type_id,
+                            droppable: unwind::Droppable::Never,
+                            dropper: Some((*impl_id, None, taken.clone())),
+                        });
+                    }
+                }
+                let mut drop_impl_methods = Vec::new();
+                if let Ok((checked, _)) = check_callers(self, pool) {
+                    for batch in &checked {
+                        for decl in batch.unit.declarations() {
+                            if let mir::Declaration::Impl(it) = decl.item().get() {
+                                if it.methods.len() == 1 {
+                                    if let Some(method) = it.methods.clone().next() {
+                                        drop_impl_methods.push((decl.id(), method.function));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let meta = unwind::ObjectUnwindMeta {
+                    sites: Vec::new(),
+                    type_drops,
+                    in_tail: None,
+                    drop_for_copy: None,
+                    drop_for_array: None,
+                    drop_impl_methods,
+                };
+                let payload = unwind::encode_meta(&meta);
+                let meta_def = unwind::meta_definition(self.name.as_str(), &payload);
+                let mut all_batches = obj.batches().to_vec();
+                let imports = obj.imports().to_vec();
+                all_batches.push(object::Batch::new(vec![meta_def]));
+                return Ok(Object::from_batches(all_batches, imports));
+            }
+            return Ok(obj);
         }
         let mut facts = unwind::UnwindFacts::new(as_rust);
         if let Err(_) = facts.parse_crate(facts_text, as_rust) {

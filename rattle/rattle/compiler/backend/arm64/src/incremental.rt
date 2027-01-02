@@ -234,6 +234,7 @@ impl CanonTypes {
 struct CanonCalleeKey {
     id: ItemId,
     args: Vec<u32>,
+    abort_caller: bool,
 }
 
 #[derive(Drop)]
@@ -260,7 +261,15 @@ impl CanonCallees {
     }
 
     fn intern(&mut self, id: ItemId, args: Vec<u32>) -> u32 {
-        let key = CanonCalleeKey { id, args };
+        self.intern_mode(id, args, false)
+    }
+
+    fn intern_mode(&mut self, id: ItemId, args: Vec<u32>, abort_caller: bool) -> u32 {
+        let key = CanonCalleeKey {
+            id,
+            args,
+            abort_caller,
+        };
         if let Some(&ccid) = self.map.get(&key) {
             return ccid;
         }
@@ -269,6 +278,15 @@ impl CanonCallees {
         self.map.insert(key, ccid);
         ccid
     }
+}
+
+fn is_catch_entry(id: ItemId) -> bool {
+    let catch_unwind = ItemId::root("std").child("panic").child("catch_unwind");
+    let attempt = ItemId::root("core")
+        .child("panicking")
+        .child("unwind")
+        .child("attempt");
+    id == catch_unwind || id == attempt
 }
 
 /// Persistent syscall name interner.
@@ -778,6 +796,7 @@ fn translate_item_key(
     canon_callees: &mut CanonCallees,
     canon_syscalls: &mut CanonSyscalls,
     c2canon: &mut HashMap<Concrete, u32>,
+    propagate_abort: bool,
 ) -> Result<CanonTarget, String> {
     if key.kind == KIND_FUNCTION {
         let Some(callee) = tmp.callees.get(key.id as usize) else {
@@ -787,7 +806,8 @@ fn translate_item_key(
         for &a in &callee.args {
             cargs.push(canon_types.from_concrete(types, a, c2canon));
         }
-        let ccid = canon_callees.intern(callee.id, cargs);
+        let abort_caller = propagate_abort && is_catch_entry(callee.id);
+        let ccid = canon_callees.intern_mode(callee.id, cargs, abort_caller);
         Ok(CanonTarget::Function(ccid))
     } else if key.kind == KIND_DESCRIPTOR {
         let Some(callee) = tmp.callees.get(key.id as usize) else {
@@ -836,6 +856,7 @@ fn translate_code_buf(
     canon_callees: &mut CanonCallees,
     canon_syscalls: &mut CanonSyscalls,
     c2canon: &mut HashMap<Concrete, u32>,
+    propagate_abort: bool,
 ) -> Result<CachedCode, String> {
     let bytes = words_to_le_bytes(&buf.words);
     let mut fixups = Vec::with_capacity(buf.fixups.len());
@@ -851,6 +872,7 @@ fn translate_code_buf(
                 canon_callees,
                 canon_syscalls,
                 c2canon,
+                propagate_abort,
             )?;
             seen_targets.insert(target);
             fixups.push(CanonFixup {
@@ -874,6 +896,7 @@ fn translate_code_buf(
                 canon_callees,
                 canon_syscalls,
                 c2canon,
+                propagate_abort,
             )?;
             if seen_targets.insert(target) {
                 extra_deps.push(target);
@@ -916,6 +939,7 @@ fn translate_encoded_data(
                 canon_callees,
                 canon_syscalls,
                 c2canon,
+                false,
             )?;
             seen_targets.insert(target);
             relocs.push(CanonPtrReloc {
@@ -939,6 +963,7 @@ fn translate_encoded_data(
                 canon_callees,
                 canon_syscalls,
                 c2canon,
+                false,
             )?;
             if seen_targets.insert(target) {
                 extra_deps.push(target);
@@ -1364,6 +1389,7 @@ impl Arm64Incremental {
         let edits = self.sync_crates(units);
         if self.last_was_unwinding {
             self.func_cache.clear();
+            self.linked = None;
             self.last_was_unwinding = false;
             self.last_as_rust = false;
             self.last_crate_unwinds.clear();

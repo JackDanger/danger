@@ -42,6 +42,8 @@ pub struct Specialized {
     reached: Option<Loaded>,
     kept: objects::Kept,
     object: Option<Arc<Object>>,
+    last_own_unwinds: Option<bool>,
+    last_facts: Option<Arc<unwind::UnwindFacts>>,
 }
 
 impl Specialized {
@@ -63,6 +65,8 @@ impl Specialized {
             reached: None,
             kept: objects::Kept::new(),
             object: None,
+            last_own_unwinds: None,
+            last_facts: None,
         }
     }
 
@@ -162,12 +166,12 @@ impl Specialized {
         &mut self,
         name: &str,
         below: Vec<Export>,
-        facts: Option<&unwind::UnwindFacts>,
+        facts: Option<Arc<unwind::UnwindFacts>>,
         own_unwinds: bool,
         pool: &Pool,
     ) -> Result<(), String> {
         let had_reached = self.reached.is_some();
-        let outcome = self.try_to_specialize(name, below.clone(), facts, own_unwinds, pool);
+        let outcome = self.try_to_specialize(name, below.clone(), facts.clone(), own_unwinds, pool);
         if outcome.is_ok() || !had_reached {
             return outcome;
         }
@@ -180,7 +184,7 @@ impl Specialized {
         &mut self,
         name: &str,
         below: Vec<Export>,
-        facts: Option<&unwind::UnwindFacts>,
+        facts: Option<Arc<unwind::UnwindFacts>>,
         own_unwinds: bool,
         pool: &Pool,
     ) -> Result<(), String> {
@@ -188,6 +192,15 @@ impl Specialized {
             return Ok(());
         };
         let (reached, changes) = reach(own, self.edited.take(), self.reached.take(), below)?;
+        let facts_same = match (&self.last_facts, &facts) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let mode_changed = self.last_own_unwinds != Some(own_unwinds) || !facts_same;
+        if mode_changed {
+            self.object = None;
+        }
         if self.object.is_none() || !matches!(&changes, Some(all) if all.is_empty()) {
             self.object = None;
             let settings = objects::Settings {
@@ -196,18 +209,22 @@ impl Specialized {
                 limits: self.limits,
             };
             let (kept, below) = (&mut self.kept, reached.stock());
-            let edited = match (&changes, facts) {
-                (Some(all), Some(facts)) => {
-                    kept.patch_unwinding(settings, own, below, all, facts, own_unwinds, pool)
+            let edited = if mode_changed {
+                None
+            } else {
+                match (&changes, facts.as_deref()) {
+                    (Some(all), Some(facts)) => {
+                        kept.patch_unwinding(settings, own, below, all, facts, own_unwinds, pool)
+                    }
+                    (Some(all), None) => kept.patch(settings, own, below, all, pool),
+                    (None, _) => None,
                 }
-                (Some(all), None) => kept.patch(settings, own, below, all, pool),
-                (None, _) => None,
             };
             let outcome = match edited {
                 Some(compiled) => Ok(compiled),
                 None => {
                     let (all, lower) = (whole(&self.by_batch, own), [below.to_bodies()]);
-                    match facts {
+                    match facts.as_deref() {
                         Some(facts) => kept.renew_unwinding(
                             settings,
                             &all,
@@ -222,6 +239,8 @@ impl Specialized {
             };
             self.object = Some(worded(outcome, self.wants_notes)?);
         }
+        self.last_own_unwinds = Some(own_unwinds);
+        self.last_facts = facts;
         self.reached = Some(reached);
         self.edited = Some(Vec::new());
         Ok(())

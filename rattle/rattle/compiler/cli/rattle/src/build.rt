@@ -119,7 +119,7 @@ fn build_listed<'a>(
     }
 
     match config::of(arguments).generator() {
-        Generator::Baseline => link(arguments, joined(&build.own), build, pool)?,
+        Generator::Baseline => link(arguments, vec![joined(&build.own)], build, pool)?,
         Generator::Quick(policy) => {
             let own = specialize(arguments, &build, policy, pool)?;
             link(arguments, own, build, pool)?;
@@ -156,17 +156,49 @@ fn specialize(
     build: &Build,
     policy: Policy,
     pool: &Pool,
-) -> Result<Object, String> {
+) -> Result<Vec<Object>, String> {
     let (name, limits) = (arguments.crate_name, arguments.limits);
     let (imported, afterward) = (stored::imported_items(&build.objects), Afterward::Exits);
-    let outcome = if arguments.unwinds {
+    if arguments.unwinds {
         let facts = unwind::UnwindFacts::parse_crates(
             &build.unwind_facts,
             arguments.unwind_as_rust,
         )
         .map_err(|e| format!("error: {e}"))?;
-        let own_unwinds = build.source_unwinds.iter().any(|&u| u);
+        let has_unwind = build.source_unwinds.iter().any(|&u| u);
+        let has_abort = build.source_unwinds.iter().any(|&u| !u);
         let below = bodies::read_wanted(&build.bodies, &build.wanted, &build.exports, pool)?;
+        if has_unwind && has_abort {
+            let mut out = Vec::with_capacity(build.bodies.len());
+            for i in 0..build.bodies.len() {
+                let mut others = Vec::with_capacity(build.bodies.len());
+                for j in 0..build.bodies.len() {
+                    if j != i {
+                        others.push(&build.bodies[j]);
+                    }
+                }
+                others.push(&below);
+                let crate_name = if i + 1 == build.bodies.len() {
+                    String::from(name)
+                } else {
+                    format!("{name}__{i}")
+                };
+                let compiled = objects::compile_crate_unwinding(
+                    &crate_name,
+                    &build.bodies[i],
+                    &others,
+                    policy,
+                    limits,
+                    Afterward::Exits,
+                    &facts,
+                    build.source_unwinds[i],
+                    pool,
+                )
+                .map_err(|error| format!("error: {}", messages::build_error(&error, "main")))?;
+                out.push(bodies::noted(compiled, arguments.wants_notes())?);
+            }
+            return Ok(out);
+        }
         let in_tail_drop = objects::find_in_tail_drop(
             &build.bodies,
             std::slice::from_ref(&below),
@@ -179,7 +211,7 @@ fn specialize(
             in_tail_drop,
             pool,
         );
-        objects::compile_shelved_unwinding(
+        let outcome = objects::compile_shelved_unwinding(
             name,
             imported,
             own,
@@ -188,16 +220,18 @@ fn specialize(
             limits,
             afterward,
             &facts,
-            own_unwinds,
+            has_unwind,
             &build.source_unwinds,
             pool,
-        )
-    } else {
-        let (own, below) = build.shelve_and_read(pool)?;
-        objects::compile_shelved(name, imported, own, &below, policy, limits, afterward, pool)
-    };
-    match outcome {
-        Ok(compiled) => bodies::noted(compiled, arguments.wants_notes()),
+        );
+        return match outcome {
+            Ok(compiled) => Ok(vec![bodies::noted(compiled, arguments.wants_notes())?]),
+            Err(error) => Err(format!("error: {}", messages::build_error(&error, "main"))),
+        };
+    }
+    let (own, below) = build.shelve_and_read(pool)?;
+    match objects::compile_shelved(name, imported, own, &below, policy, limits, afterward, pool) {
+        Ok(compiled) => Ok(vec![bodies::noted(compiled, arguments.wants_notes())?]),
         Err(error) => Err(format!("error: {}", messages::build_error(&error, "main"))),
     }
 }
@@ -207,17 +241,22 @@ fn specialize(
 #[unconfined]
 fn link(
     arguments: &Arguments<'_>,
-    own: Object,
+    own: Vec<Object>,
     mut build: Build,
     pool: &Pool,
 ) -> Result<(), String> {
-    // A short source may have made much code of the built crates' generic functions.
-    if count_definitions(&own) >= DEFINITIONS_OF_A_BRIEF_BUILD {
+    let mut total_defs = 0usize;
+    for obj in &own {
+        total_defs = total_defs.saturating_add(count_definitions(obj));
+    }
+    if total_defs >= DEFINITIONS_OF_A_BRIEF_BUILD {
         pool.set_brief(false);
     }
 
     let mut objects = std::mem::replace(&mut build.objects, Vec::new());
-    objects.push(stored::Input::Loaded(own));
+    for obj in own {
+        objects.push(stored::Input::Loaded(obj));
+    }
 
     parallel::leave(pool, std::mem::replace(&mut build.bodies, Vec::new()));
     parallel::leave(pool, std::mem::replace(&mut build.exports, Vec::new()));

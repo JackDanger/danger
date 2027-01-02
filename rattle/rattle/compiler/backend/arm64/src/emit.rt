@@ -3317,6 +3317,112 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(())
     }
 
+    #[inline(never)]
+    #[partial]
+    fn emit_unwind_call_after<'c>(
+        &mut self,
+        to: Local,
+        cursor: &mut Body<'c>,
+        call_word: usize,
+        site_idx: usize,
+        unwind_callee_id: Option<ItemId>,
+    ) -> Result<Option<(usize, Body<'c>)>, String> {
+        let check = unwind::check_after(to, &cursor.copy());
+        let never_unwinds = unwind_callee_id.is_some_and(Known::never_unwinds);
+        let kind = if never_unwinds {
+            Arm64SiteKind::Barrier
+        } else if let Some(u) = &self.unwind {
+            u.site_kind(site_idx)
+        } else {
+            Arm64SiteKind::Barrier
+        };
+        match (check, kind) {
+            (Some(c), Arm64SiteKind::Barrier) => {
+                *cursor = c.rest;
+                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
+                if let Some(u) = &mut self.unwind {
+                    u.call_index = u.call_index.saturating_add(1).saturating_add(c.tail_calls);
+                }
+                Ok(None)
+            }
+            (Some(c), Arm64SiteKind::Catch) => {
+                *cursor = c.rest;
+                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
+                let after_pad = self.b.new_label();
+                let pad_lbl = self.b.new_label();
+                self.b.stmt_b(after_pad);
+                self.b.bind(pad_lbl);
+                self.b.call_item(rt_key(RT_UNWIND_CATCH));
+                self.b.emit(movz(X0, 1, 0));
+                self.b.emit(mov_sp(SP, FP));
+                self.b.emit(ldp_post(FP, LR, SP, 2));
+                self.b.emit(RET);
+                self.b.bind(after_pad);
+                self.b.unwind_sites.push(Arm64LocalSite {
+                    call_word,
+                    pad_label: Some(pad_lbl),
+                    action: ACTION_CATCH,
+                });
+                self.local_ranges.clear();
+                self.known_bools.clear();
+                if let Some(u) = &mut self.unwind {
+                    u.call_index = u.call_index.saturating_add(1).saturating_add(c.tail_calls);
+                }
+                Ok(None)
+            }
+            (Some(c), Arm64SiteKind::Pass) => {
+                *cursor = c.rest;
+                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
+                let after_pad = self.b.new_label();
+                let pad_lbl = self.b.new_label();
+                self.b.stmt_b(after_pad);
+                self.b.bind(pad_lbl);
+                self.local_ranges.clear();
+                self.known_bools.clear();
+                self.emit_unwind_after_items(None, &c.addresses)?;
+                if let Some(u) = &mut self.unwind {
+                    u.call_index = u.call_index.saturating_add(1);
+                    u.tail_depth = u.tail_depth.saturating_add(1);
+                }
+                self.b.unwind_sites.push(Arm64LocalSite {
+                    call_word,
+                    pad_label: Some(pad_lbl),
+                    action: ACTION_CLEANUP,
+                });
+                Ok(Some((after_pad, c.tail)))
+            }
+            (None, Arm64SiteKind::Barrier) => Ok(None),
+            (None, Arm64SiteKind::Catch) => {
+                let after_pad = self.b.new_label();
+                let pad_lbl = self.b.new_label();
+                self.b.stmt_b(after_pad);
+                self.b.bind(pad_lbl);
+                self.b.call_item(rt_key(RT_UNWIND_CATCH));
+                self.b.emit(movz(X0, 1, 0));
+                self.b.emit(mov_sp(SP, FP));
+                self.b.emit(ldp_post(FP, LR, SP, 2));
+                self.b.emit(RET);
+                self.b.bind(after_pad);
+                self.b.unwind_sites.push(Arm64LocalSite {
+                    call_word,
+                    pad_label: Some(pad_lbl),
+                    action: ACTION_CATCH,
+                });
+                self.local_ranges.clear();
+                self.known_bools.clear();
+                Ok(None)
+            }
+            (None, Arm64SiteKind::Pass) => {
+                self.b.unwind_sites.push(Arm64LocalSite {
+                    call_word,
+                    pad_label: None,
+                    action: ACTION_PASS_THROUGH,
+                });
+                Ok(None)
+            }
+        }
+    }
+
     #[partial]
     fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
         let mut cursor = body.copy();
@@ -3539,103 +3645,22 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             }
                         }
                     } else if let Some(site_idx) = site_idx_opt {
-                        let check = unwind::check_after(to, &cursor.copy());
-                        let never_unwinds = unwind_callee_id.is_some_and(Known::never_unwinds);
-                        let kind = if never_unwinds {
-                            Arm64SiteKind::Barrier
-                        } else if let Some(u) = &self.unwind {
-                            u.site_kind(site_idx)
-                        } else {
-                            Arm64SiteKind::Barrier
-                        };
-                        match (check, kind) {
-                            (Some(c), Arm64SiteKind::Barrier) => {
-                                cursor = c.rest;
-                                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
-                                if let Some(u) = &mut self.unwind {
-                                    u.call_index = u.call_index.saturating_add(1).saturating_add(c.tail_calls);
-                                }
+                        if let Some((after_pad, tail)) = self.emit_unwind_call_after(
+                            to,
+                            &mut cursor,
+                            call_word,
+                            site_idx,
+                            unwind_callee_id,
+                        )? {
+                            let tail_res = self.emit_body(&tail, cur_depth);
+                            if let Some(u) = &mut self.unwind {
+                                u.tail_depth = u.tail_depth.saturating_sub(1);
                             }
-                            (Some(c), Arm64SiteKind::Catch) => {
-                                cursor = c.rest;
-                                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
-                                let after_pad = self.b.new_label();
-                                let pad_lbl = self.b.new_label();
-                                self.b.stmt_b(after_pad);
-                                self.b.bind(pad_lbl);
-                                self.b.call_item(rt_key(RT_UNWIND_CATCH));
-                                self.b.emit(movz(X0, 1, 0));
-                                self.b.emit(mov_sp(SP, FP));
-                                self.b.emit(ldp_post(FP, LR, SP, 2));
-                                self.b.emit(RET);
-                                self.b.bind(after_pad);
-                                self.b.unwind_sites.push(Arm64LocalSite {
-                                    call_word,
-                                    pad_label: Some(pad_lbl),
-                                    action: ACTION_CATCH,
-                                });
-                                self.local_ranges.clear();
-                                self.known_bools.clear();
-                                if let Some(u) = &mut self.unwind {
-                                    u.call_index = u.call_index.saturating_add(1).saturating_add(c.tail_calls);
-                                }
-                            }
-                            (Some(c), Arm64SiteKind::Pass) => {
-                                cursor = c.rest;
-                                self.emit_unwind_after_items(c.deliver, &c.addresses)?;
-                                let after_pad = self.b.new_label();
-                                let pad_lbl = self.b.new_label();
-                                self.b.stmt_b(after_pad);
-                                self.b.bind(pad_lbl);
-                                self.local_ranges.clear();
-                                self.known_bools.clear();
-                                self.emit_unwind_after_items(None, &c.addresses)?;
-                                if let Some(u) = &mut self.unwind {
-                                    u.call_index = u.call_index.saturating_add(1);
-                                    u.tail_depth = u.tail_depth.saturating_add(1);
-                                }
-                                let tail_res = self.emit_body(&c.tail, cur_depth);
-                                if let Some(u) = &mut self.unwind {
-                                    u.tail_depth = u.tail_depth.saturating_sub(1);
-                                }
-                                tail_res?;
-                                self.b.emit(UDF);
-                                self.b.bind(after_pad);
-                                self.b.unwind_sites.push(Arm64LocalSite {
-                                    call_word,
-                                    pad_label: Some(pad_lbl),
-                                    action: ACTION_CLEANUP,
-                                });
-                                self.local_ranges.clear();
-                                self.known_bools.clear();
-                            }
-                            (None, Arm64SiteKind::Barrier) => {}
-                            (None, Arm64SiteKind::Catch) => {
-                                let after_pad = self.b.new_label();
-                                let pad_lbl = self.b.new_label();
-                                self.b.stmt_b(after_pad);
-                                self.b.bind(pad_lbl);
-                                self.b.call_item(rt_key(RT_UNWIND_CATCH));
-                                self.b.emit(movz(X0, 1, 0));
-                                self.b.emit(mov_sp(SP, FP));
-                                self.b.emit(ldp_post(FP, LR, SP, 2));
-                                self.b.emit(RET);
-                                self.b.bind(after_pad);
-                                self.b.unwind_sites.push(Arm64LocalSite {
-                                    call_word,
-                                    pad_label: Some(pad_lbl),
-                                    action: ACTION_CATCH,
-                                });
-                                self.local_ranges.clear();
-                                self.known_bools.clear();
-                            }
-                            (None, Arm64SiteKind::Pass) => {
-                                self.b.unwind_sites.push(Arm64LocalSite {
-                                    call_word,
-                                    pad_label: None,
-                                    action: ACTION_PASS_THROUGH,
-                                });
-                            }
+                            tail_res?;
+                            self.b.emit(UDF);
+                            self.b.bind(after_pad);
+                            self.local_ranges.clear();
+                            self.known_bools.clear();
                         }
                     }
                 }

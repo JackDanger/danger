@@ -45,7 +45,7 @@ pub fn prepare_bodies_for_unwind(
             let preserve = facts.needs_mir_preserved(id);
             let is_known = UnwindFacts::is_known_or_in_tail(id, in_tail_drop);
             let is_bar = !crate_unwinds || facts.is_barrier(id);
-            if has_u || preserve {
+            if has_u || preserve || is_known {
                 no_inline_into.insert(id);
             }
             let force_never = is_known || is_bar || preserve || has_u;
@@ -68,7 +68,7 @@ pub fn prepare_bodies_for_unwind(
             let preserve = facts.needs_mir_preserved(id);
             let is_known = UnwindFacts::is_known_or_in_tail(id, in_tail_drop);
             let is_bar = !crate_unwinds || facts.is_barrier(id);
-            if has_u || preserve {
+            if has_u || preserve || is_known {
                 no_inline_into.insert(id);
             }
             let force_never = is_known || is_bar || preserve || has_u;
@@ -253,9 +253,13 @@ pub fn build_unwinding(
     let recurred = recur::crates_unwinding(&applied, &all_no_inline, pool);
     let folded = fold_loads(&recurred, pool);
     let mut existing_fns = HashSet::new();
+    let mut existing_decls = HashSet::new();
     for unit in &folded {
         for func in unit.functions() {
             existing_fns.insert(func.id());
+        }
+        for decl in unit.declarations() {
+            existing_decls.insert(decl.id());
         }
     }
     let mut roots = Vec::new();
@@ -269,7 +273,30 @@ pub fn build_unwinding(
             roots.push(id);
         }
     }
-    for (_, method_id) in drop_impl_methods_units(&folded) {
+    for decl_id in [facts.in_tail(), facts.by_copy(), facts.for_array()] {
+        if let Some(id) = decl_id {
+            if existing_decls.contains(&id) {
+                roots.push(id);
+            }
+        }
+    }
+    for &type_id in facts.drops().keys() {
+        if existing_decls.contains(&type_id) {
+            roots.push(type_id);
+        }
+    }
+    for (&type_id, &(impl_id, _)) in facts.droppers() {
+        if existing_decls.contains(&type_id) {
+            roots.push(type_id);
+        }
+        if existing_decls.contains(&impl_id) {
+            roots.push(impl_id);
+        }
+    }
+    for (impl_id, method_id) in drop_impl_methods_units(&folded) {
+        if existing_decls.contains(&impl_id) {
+            roots.push(impl_id);
+        }
         if existing_fns.contains(&method_id) {
             roots.push(method_id);
         }
@@ -500,22 +527,23 @@ pub fn compile_crate_unwinding(
     let imports = collect_imports(&definitions, &defined_keys, crates);
     let _ = below;
     let mut batches = vec![Batch::new(definitions)];
-    if own_unwinds {
-        let mut own_decl_ids = HashSet::new();
-        for d in own.declarations() {
-            own_decl_ids.insert(d.id);
-        }
-        let type_drops = type_drop_facts(facts)
-            .into_iter()
-            .filter(|e| own_decl_ids.contains(&e.type_id))
-            .collect();
+    let mut own_decl_ids = HashSet::new();
+    for d in own.declarations() {
+        own_decl_ids.insert(d.id);
+    }
+    let type_drops: Vec<unwind::TypeDropFact> = type_drop_facts(facts)
+        .into_iter()
+        .filter(|e| own_decl_ids.contains(&e.type_id))
+        .collect();
+    let drop_impl_methods = drop_impl_methods_bodies(own);
+    if own_unwinds || !type_drops.is_empty() || !drop_impl_methods.is_empty() {
         let meta = ObjectUnwindMeta {
-            sites,
+            sites: if own_unwinds { sites } else { Vec::new() },
             type_drops,
-            in_tail: facts.in_tail(),
-            drop_for_copy: facts.by_copy(),
-            drop_for_array: facts.for_array(),
-            drop_impl_methods: drop_impl_methods_bodies(own),
+            in_tail: if own_unwinds { facts.in_tail() } else { None },
+            drop_for_copy: if own_unwinds { facts.by_copy() } else { None },
+            drop_for_array: if own_unwinds { facts.for_array() } else { None },
+            drop_impl_methods,
         };
         let payload = unwind::encode_meta(&meta);
         batches.push(Batch::new(vec![meta_definition("crate", &payload)]));

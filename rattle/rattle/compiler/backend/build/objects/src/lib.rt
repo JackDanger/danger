@@ -121,6 +121,60 @@ pub fn compile_unwinding(
     )
 }
 
+pub fn compile_crate_unwinding(
+    crate_name: &str,
+    own: &Bodies,
+    below: &[&Bodies],
+    policy: Policy,
+    limits: CompilationConfig,
+    afterward: Afterward,
+    facts: &unwind::UnwindFacts,
+    own_unwinds: bool,
+    pool: &Pool,
+) -> Result<Compiled, BuildError> {
+    let mut in_tail_drop = None;
+    if let Some(impl_id) = facts.in_tail() {
+        'find_tail: for &bodies in std::iter::once(&own).chain(below.iter()) {
+            for decl in bodies.declarations() {
+                if decl.id == impl_id {
+                    if let Declaration::Impl(it) = decl.declaration.get() {
+                        in_tail_drop = it.methods.clone().next().map(|m| m.function);
+                        break 'find_tail;
+                    }
+                }
+            }
+        }
+    }
+    let methods = drop_impl_methods(own);
+    let own_shelf = shelves::of_one_unwinding(own, facts, own_unwinds, in_tail_drop);
+    let lower_shelf = shelves::below_unwinding_refs(vec![own], below, facts, in_tail_drop);
+    let mut foreign = own.foreign().to_vec();
+    for &b in below {
+        foreign.append(&mut b.foreign().to_vec());
+    }
+    let ctx = emitter::UnwindContext {
+        facts,
+        crate_unwinds: own_unwinds,
+        in_tail_drop,
+        crate_name,
+        abort_fns: None,
+    };
+    compile_shelves_unwinding(
+        ItemId::root(crate_name),
+        &own_shelf,
+        &lower_shelf,
+        &foreign,
+        Scope::Crate,
+        None,
+        policy,
+        limits,
+        afterward,
+        ctx,
+        methods,
+        pool,
+    )
+}
+
 pub fn compile_shelved_unwinding<'a>(
     main_crate: &str,
     mut imported: HashSet<ItemId>,
@@ -167,6 +221,27 @@ pub fn compile_shelved_unwinding<'a>(
     let mut entries = Some(imported);
     if let Some(entries) = &mut entries {
         entries.extend(own.linked.iter().copied());
+        entries.insert(unwind::STD_PANIC_FROM_CORE_ID());
+        entries.insert(unwind::TELL_ID());
+        if let Some(id) = in_tail_drop {
+            entries.insert(id);
+        }
+        for decl_id in [facts.in_tail(), facts.by_copy(), facts.for_array()] {
+            if let Some(id) = decl_id {
+                entries.insert(id);
+            }
+        }
+        for &(impl_id, method_id) in &methods {
+            entries.insert(impl_id);
+            entries.insert(method_id);
+        }
+        for &type_id in facts.drops().keys() {
+            entries.insert(type_id);
+        }
+        for (&type_id, &(impl_id, _)) in facts.droppers() {
+            entries.insert(type_id);
+            entries.insert(impl_id);
+        }
     }
     let compiled = compile_shelves_unwinding(
         ItemId::root(main_crate),

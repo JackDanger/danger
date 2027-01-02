@@ -30,7 +30,7 @@ pub fn objects(
         Generator::Baseline | Generator::Optimizing => Policy::with_exposed(0),
     };
     let (mut objects, mut versions, mut imported) = (Vec::new(), Vec::new(), HashSet::new());
-    let (mut own, mut exports) = (Vec::new(), Vec::new());
+    let (mut own, mut own_names, mut exports) = (Vec::new(), Vec::new(), Vec::new());
     let (mut texts, mut crate_unwinds) = (Vec::new(), Vec::new());
     for it in listed {
         let Some(Some(kept)) = crates.get(it.position) else {
@@ -54,6 +54,7 @@ pub fn objects(
         } else if let Some(specialized) = &kept.specialized {
             if let Some(bodies) = specialized.bodies() {
                 own.push(bodies);
+                own_names.push(it.name);
                 if arguments.unwinds {
                     let t = kept.unwind_facts.clone().unwrap_or_default();
                     crate_unwinds.push(!t.trim_start().starts_with("mode abort"));
@@ -65,14 +66,40 @@ pub fn objects(
     steps::check_versions(&versions)?;
 
     let below = [bodies::read_reached(&own, &exports, pool)?];
-    let outcome = if arguments.unwinds {
+    if arguments.unwinds {
         let facts = unwind::UnwindFacts::parse_crates(&texts, arguments.unwind_as_rust)
             .map_err(|e| format!("error: {e}"))?;
-        let own_unwinds = crate_unwinds.iter().any(|&u| u);
+        let has_unwind = crate_unwinds.iter().any(|&u| u);
+        let has_abort = crate_unwinds.iter().any(|&u| !u);
+        if has_unwind && has_abort {
+            for i in 0..own.len() {
+                let mut others = Vec::with_capacity(own.len());
+                for j in 0..own.len() {
+                    if j != i {
+                        others.push(&own[j]);
+                    }
+                }
+                others.push(&below[0]);
+                let compiled = objects::compile_crate_unwinding(
+                    own_names[i],
+                    &own[i],
+                    &others,
+                    policy,
+                    arguments.limits,
+                    Afterward::GoesOn,
+                    &facts,
+                    crate_unwinds[i],
+                    pool,
+                )
+                .map_err(|error| format!("error: {}", messages::build_error(&error, "main")))?;
+                objects.push(Arc::new(bodies::noted(compiled, arguments.wants_notes())?));
+            }
+            return Ok(objects);
+        }
         let in_tail_drop = objects::find_in_tail_drop(&own, &below, facts.in_tail());
         let shelved =
             objects::Shelved::new_unwinding(&own, &crate_unwinds, &facts, in_tail_drop, pool);
-        objects::compile_shelved_unwinding(
+        let outcome = objects::compile_shelved_unwinding(
             arguments.crate_name,
             imported,
             shelved,
@@ -81,22 +108,28 @@ pub fn objects(
             arguments.limits,
             Afterward::GoesOn,
             &facts,
-            own_unwinds,
+            has_unwind,
             &crate_unwinds,
             pool,
-        )
-    } else {
-        objects::compile_reached(
-            arguments.crate_name,
-            imported,
-            &own,
-            &below,
-            policy,
-            arguments.limits,
-            Afterward::GoesOn,
-            pool,
-        )
-    };
+        );
+        return match outcome {
+            Ok(compiled) => {
+                objects.push(Arc::new(bodies::noted(compiled, arguments.wants_notes())?));
+                Ok(objects)
+            }
+            Err(error) => Err(format!("error: {}", messages::build_error(&error, "main"))),
+        };
+    }
+    let outcome = objects::compile_reached(
+        arguments.crate_name,
+        imported,
+        &own,
+        &below,
+        policy,
+        arguments.limits,
+        Afterward::GoesOn,
+        pool,
+    );
     match outcome {
         Ok(compiled) => objects.push(Arc::new(bodies::noted(compiled, arguments.wants_notes())?)),
         Err(error) => return Err(format!("error: {}", messages::build_error(&error, "main"))),
