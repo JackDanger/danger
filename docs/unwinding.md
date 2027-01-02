@@ -60,7 +60,9 @@ frame aborts.
   report dependencies, so check for it if you use a server framework that
   catches panics in handlers. `panic = "abort"` in the table above, or in
   Cargo's profile, turns the warning off.
-- **It needs an archiver.** `llvm-ar-19`, `llvm-ar` or `ar`.
+- **The LLVM backend needs an archiver,** `llvm-ar-19`, `llvm-ar` or `ar`. To
+  build for AArch64 on x86-64 it also needs that target's C headers
+  (`sudo apt install libc6-dev-arm64-cross`).
 
 ## Try the two models
 

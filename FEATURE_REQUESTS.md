@@ -63,7 +63,7 @@ Where one does not hold yet, the gap is a request below.
   when the text is fixed, and its text for an index or a range names the numbers. Done when
   `unwind_payloads.rs` covers each, and prints what rustc's build does.
 - **Unwind out of every library callback.** With `panic = "unwind"`, a panic of a program's closure or impl aborts
-  the LLVM build where the library's `unsafe` code calls it: `sort_by`
+  the program where the library's `unsafe` code calls it: `sort_by`
   (`tools/mir-llvm/tests/programs/unwind_std_sort_by.rs`), `Vec::clone`, `dedup_by_key`, `array::from_fn`, the
   `Ord` of a key in a `BTreeMap` or `BinaryHeap`, the initializer of a `thread_local!`, the body of `thread::scope`
   and a `Drop` that panics inside a `Vec`, `Box` or `Arc`. Rust catches each. `LocalKey::with` shows a way that
