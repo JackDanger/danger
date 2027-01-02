@@ -290,20 +290,44 @@ impl Host {
         }
     }
 
+    /// Whether an argument of one of `params` may fill a whole word. An entry of a queue holds the number of
+    /// the job in its low 8 bits and the argument above it. Then a second word holds the high 8 bits of the
+    /// argument, after the entries.
+    fn wide<'a>(mut params: impl Iterator<Item = &'a Option<(String, Tokens)>>) -> bool {
+        params.any(|p| p.as_ref().is_some_and(|(_, ty)| !["u8", "u16", "u32"].contains(&text(ty).trim())))
+    }
+
+    fn wide_jobs(&self, pool: usize) -> bool {
+        Self::wide(self.jobs.iter().filter(|j| j.pool == self.pools[pool].name).map(|j| &j.param))
+    }
+
+    fn wide_callbacks(&self, events: usize) -> bool {
+        Self::wide(self.callbacks.iter().filter(|c| c.events == self.events[events].name).map(|c| &c.param))
+    }
+
+    /// The code that puts argument `arg` of a `wide` queue in the local `sent`, the argument to pass, and the
+    /// code that keeps the high bits once the entry is in the queue at `at`.
+    fn sent(wide: bool, sent: &str, arg: &str, at: &str, capacity: &str) -> (String, String, String) {
+        match wide {
+            true => (format!("let {sent}: u64 = ({arg}) as u64; "), sent.to_owned(), format!("__host_set_high(&mut *__h, {at}, {capacity}, {sent} >> 56);")),
+            false => (String::new(), arg.to_owned(), String::new()),
+        }
+    }
+
     /// The first word of pool `p`: its threads in use, its running jobs, then its queue's head and
     /// length, and the queue.
     fn pool_word(&self, p: usize) -> String {
         let mut at = format!("{} + {} + {}", self.threads(), self.tasks.len(), self.cvs.len());
         for k in 0..p {
-            at = format!("{at} + 3 + {}", self.queue_len(k));
+            at = format!("{at} + 3 + {}{}", if self.wide_jobs(k) { "2 * " } else { "" }, self.queue_len(k));
         }
         format!("({at})")
     }
 
     fn events_word(&self, e: usize) -> String {
         let mut at = self.pool_word(self.pools.len());
-        for ev in self.events.iter().take(e) {
-            at = format!("{at} + 1 + ({})", text(&ev.capacity));
+        for (k, ev) in self.events.iter().enumerate().take(e) {
+            at = format!("{at} + 1 + {}({})", if self.wide_callbacks(k) { "2 * " } else { "" }, text(&ev.capacity));
         }
         format!("({at})")
     }
@@ -541,6 +565,22 @@ fn declarations(tokens: &[Token]) -> Result<(Host, Tokens)> {
             return Err(Error::at(cb.line, format!("callback `{}` runs on `{}`, and there is no `events {} capacity C;`", cb.name, cb.events, cb.events)));
         }
     }
+    // An entry of a queue names its job in 8 bits, and no job has the number 0.
+    const MOST: usize = 255;
+    for pool in &host.pools {
+        if let Some(job) = host.jobs.iter().filter(|j| j.pool == pool.name).nth(MOST) {
+            return Err(Error::at(job.line, format!("pool `{}` has more than {MOST} jobs: `{}` is one too many", pool.name, job.name)));
+        }
+    }
+    // Nor has a condition variable, which the word of a thread that waits names in 8 bits.
+    if let Some(cv) = host.cvs.get(MOST) {
+        return Err(Error::at(cv.line, format!("a program has at most {MOST} condition variables: `{}` is one too many", cv.name)));
+    }
+    for events in &host.events {
+        if let Some(cb) = host.callbacks.iter().filter(|c| c.events == events.name).nth(MOST) {
+            return Err(Error::at(cb.line, format!("events `{}` has more than {MOST} callbacks: `{}` is one too many", events.name, cb.name)));
+        }
+    }
     Ok((host, rest))
 }
 
@@ -739,16 +779,19 @@ impl Host {
                         let (w, q) = (self.pool_word(p), self.queue_len(p));
                         let arg = if arg.is_empty() { "0".to_string() } else { text(&arg) };
                         let kind = self.jobs.iter().filter(|o| o.pool == job.pool).position(|o| o.name == job.name).expect("its own pool") + 1;
-                        let entry = format!("({kind} as u64) | ((({arg}) as u64) << 8)");
                         let n = self.fresh();
+                        let (sent, arg, high) = Self::sent(self.wide_jobs(p), &format!("__sent{n}"), &arg, &format!("{w} + 2"), &q);
+                        let entry = format!("({kind} as u64) | ((({arg}) as u64) << 8)");
+                        let kept = |ok: &str| if high.is_empty() { String::new() } else { format!(" if {ok} {{ {high} }}") };
                         let code = match result {
                             Some(binding) => {
                                 let name = binding.first().filter(|b| b.is_ident()).map(|b| b.text.clone()).ok_or_else(|| Error::at(line, "`let NAME = submit ..;` binds one name"))?;
-                                format!("let mut {name}: bool = false; lock __h = __host {{ {name} = __host_submit(&mut *__h, {w}, {q}, {entry}); }}")
+                                format!("let mut {name}: bool = false; lock __h = __host {{ {sent}{name} = __host_submit(&mut *__h, {w}, {q}, {entry});{} }}", kept(&name))
                             }
                             None => format!(
-                                "lock __h = __host {{ let __sub{n}: bool = __host_submit(&mut *__h, {w}, {q}, {entry}); assert!(__sub{n}, \"CANNOT_SCHEDULE_TASK: the queue of pool `{}` is full\"); }}",
-                                job.pool
+                                "lock __h = __host {{ {sent}let __sub{n}: bool = __host_submit(&mut *__h, {w}, {q}, {entry}); assert!(__sub{n}, \"CANNOT_SCHEDULE_TASK: the queue of pool `{}` is full\");{} }}",
+                                job.pool,
+                                kept(&format!("__sub{n}"))
                             ),
                         };
                         out.extend(toks(&code, line));
@@ -788,9 +831,11 @@ impl Host {
                         let arg = if arg.is_empty() { "0".to_string() } else { text(&arg) };
                         let n = self.fresh();
                         let id = self.callbacks.iter().filter(|o| o.events == cb.events).position(|o| o.name == cb.name).expect("its own events") + 1;
+                        let (sent, arg, high) = Self::sent(self.wide_callbacks(e), &format!("__sent{n}"), &arg, &w, &format!("({cap}) as u64"));
+                        let kept = if high.is_empty() { String::new() } else { format!(" if __fire{n} {{ {high} }}") };
                         out.extend(toks(
                             &format!(
-                                "let mut __fire{n}: bool = false; lock __h = __host {{ __fire{n} = __host_push(&mut *__h, {w}, ({cap}) as u64, ({id} as u64) | ((({arg}) as u64) << 8)); }} assert!(__fire{n}, \"events `{}`: more than its capacity of callbacks queued at once: raise it\");",
+                                "let mut __fire{n}: bool = false; lock __h = __host {{ {sent}__fire{n} = __host_push(&mut *__h, {w}, ({cap}) as u64, ({id} as u64) | ((({arg}) as u64) << 8));{kept} }} assert!(__fire{n}, \"events `{}`: more than its capacity of callbacks queued at once: raise it\");",
                                 cb.events
                             ),
                             line,
@@ -1123,9 +1168,13 @@ impl Host {
                 }
             }
             self.me.replace(self.host_word(&format!("({before}) + __i")));
+            let (high, take, arg) = match self.wide_jobs(p) {
+                true => ("let mut __high: u64 = 0; ", format!("__high = __host_take_high(&mut *__hw, {w} + 2, {q}); "), "(__job >> 8) | (__high << 56)"),
+                false => ("", String::new(), "__job >> 8"),
+            };
             out.extend(toks(
                 &format!(
-                    "proc {0}_worker[__i in 0..({1})] daemon {{ let mut __busy: bool = false; loop {{ let mut __job: u64 = 0; lock __hw = __host until __host_job_ready(&*__hw, {w}, ({1}) as u64) {{ __job = __host_job_take(&mut *__hw, {w}, {q}); __busy = true; }} let __arg: u64 = __job >> 8;",
+                    "proc {0}_worker[__i in 0..({1})] daemon {{ let mut __busy: bool = false; loop {{ let mut __job: u64 = 0; {high}lock __hw = __host until __host_job_ready(&*__hw, {w}, ({1}) as u64) {{ {take}__job = __host_job_take(&mut *__hw, {w}, {q}); __busy = true; }} let __arg: u64 = {arg};",
                     pool.name,
                     text(&pool.threads)
                 ),
@@ -1163,9 +1212,13 @@ impl Host {
             let w = self.events_word(e);
             self.me.replace(self.host_word(&format!("{}", clock + self.tasks.len() + e)));
             let cap = text(&events.capacity);
+            let (high, take, arg) = match self.wide_callbacks(e) {
+                true => ("let mut __high: u64 = 0; ", format!("__high = __host_take_high(&mut *__h, {w}, ({cap}) as u64); "), "(__event >> 8) | (__high << 56)"),
+                false => ("", String::new(), "__event >> 8"),
+            };
             out.extend(toks(
                 &format!(
-                    "proc {} daemon {{ loop {{ let mut __event: u64 = 0; lock __h = __host until (__h[{w}] & 4294967295) != 0 {{ __event = __host_pop(&mut *__h, {w}, ({cap}) as u64); }} let __arg: u64 = __event >> 8;",
+                    "proc {} daemon {{ loop {{ let mut __event: u64 = 0; {high}lock __h = __host until (__h[{w}] & 4294967295) != 0 {{ {take}__event = __host_pop(&mut *__h, {w}, ({cap}) as u64); }} let __arg: u64 = {arg};",
                     events.name
                 ),
                 events.line,
@@ -1297,6 +1350,16 @@ fn __host_pop(h: &mut [u64; __HOST_LEN], at: usize, capacity: u64) -> u64 {
     h[at + 1 + head as usize] = 0;
     h[at] = (((head + 1) % capacity) << 32) | (len - 1);
     entry
+}
+fn __host_set_high(h: &mut [u64; __HOST_LEN], at: usize, capacity: u64, high: u64) {
+    let (head, len) = (h[at] >> 32, h[at] & __HOST_LOW);
+    h[at + 1 + (capacity + (head + len - 1) % capacity) as usize] = high;
+}
+fn __host_take_high(h: &mut [u64; __HOST_LEN], at: usize, capacity: u64) -> u64 {
+    let slot = at + 1 + (capacity + (h[at] >> 32)) as usize;
+    let high = h[slot];
+    h[slot] = 0;
+    high
 }
 fn __host_submit(h: &mut [u64; __HOST_LEN], pool: usize, queue: u64, entry: u64) -> bool {
     __host_push(h, pool + 2, queue, entry)

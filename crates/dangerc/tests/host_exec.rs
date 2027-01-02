@@ -101,6 +101,18 @@ fn a_callback_inline_runs_under_the_callers_locks() {
 }
 
 #[test]
+fn a_callback_without_an_argument_is_proved_afresh_for_every_size() {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/server_slice.dg");
+    let file = scratch("server_slice_afresh.dg", &std::fs::read_to_string(example).unwrap());
+    let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+    assert_eq!(code, 0, "{text}");
+    for claim in ["`panic`", "`overflow`", "`counted`", "`capacity`", "`installs`"] {
+        let said = format!("{claim}: proved for runs of every length, for every value of the params where LANES >= 1 and NP >= 2\n");
+        assert!(text.contains(&said), "{claim}: {text}");
+    }
+}
+
+#[test]
 fn a_keeper_leader_lock_hands_over_at_expiry_through_the_watch() {
     expectations_hold("keeper.dg");
     let (code, text) = run(&["audit", fixture("keeper.dg").to_str().unwrap(), "--brief"]);
@@ -457,4 +469,74 @@ fn a_timed_acquire_keeps_the_units_of_its_semaphore() {
     let file = scratch("timed_acquire.dg", &std::fs::read_to_string(fixture("timed_acquire.dg")).unwrap());
     let (_, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
     assert!(text.contains("lemma `lanes_conserved`: proved for runs of every length and every WAIT"), "{text}");
+}
+
+#[test]
+fn a_job_and_a_callback_get_every_bit_of_their_argument() {
+    // The queue kept an argument above the job's number in one word, so the high 8 bits were lost and
+    // a claim that no job saw them was proved.
+    let forms = [("job", "pool work threads 1 queue 2;", "job take(x: u64) on work", "submit"), ("callback", "events keeper capacity 2;", "callback take(x: u64) on keeper", "fire")];
+    for (form, host, item, hand) in forms {
+        for arg in ["72057594037927936", "18446744073709551615"] {
+            let source = format!("{host}\nshared got: u64 = 7;\n{item} {{ store got = x; }}\nproc p {{ {hand} take({arg}); {hand} take(3); }}\ninvariant small: got < 8;\ninvariant kept: got == 7 || got == {arg} || got == 3;\n");
+            let file = scratch(&format!("{form}_argument.dg"), &source);
+            let (code, text) = run(&["check", file.to_str().unwrap()]);
+            assert_eq!(code, 1, "{form} {arg}: {text}");
+            assert!(text.contains("INVARIANT VIOLATED: `small`") && !text.contains("VIOLATED: `kept`"), "{form} {arg}: {text}");
+            let (code, text) = run(&["prove", file.to_str().unwrap(), "--fresh"]);
+            assert_eq!(code, 1, "{form} {arg}: {text}");
+            assert!(!text.contains("`small`: proved"), "{form} {arg}: {text}");
+        }
+        // A smaller argument shares the word of its job's number, and its largest value fits.
+        let source = format!("{host}\nshared got: u64 = 7;\n{} {{ store got = x as u64; }}\nproc p {{ {hand} take(4294967295); }}\ninvariant kept: got == 7 || got == 4294967295;\ninvariant unseen: got == 7;\n", item.replace("u64", "u32"));
+        let file = scratch(&format!("{form}_argument_32.dg"), &source);
+        let (code, text) = run(&["check", file.to_str().unwrap()]);
+        assert_eq!(code, 1, "{form}: {text}");
+        assert!(text.contains("INVARIANT VIOLATED: `unseen`") && !text.contains("VIOLATED: `kept`"), "{form}: {text}");
+    }
+}
+
+#[test]
+fn jobs_with_and_without_an_argument_run_in_the_order_they_were_queued() {
+    // Five entries in a queue of two, so that its words are used again.
+    let forms = [("job", "pool work threads 1 queue 2;", "on work", "submit"), ("callback", "events keeper capacity 2;", "on keeper", "fire")];
+    for (form, host, on, hand) in forms {
+        let plain = if form == "job" { "plain()" } else { "plain" };
+        let source = format!(
+            "{host}\nshared next: Mutex<u64> = 0;\nshared wrong: u64 = 0;\n\
+             {form} take(x: u64) {on} {{ lock n = next {{ if !((*n == 0 && x == 18446744073709551615) || (*n == 2 && x == 72057594037927936) || (*n == 3 && x == 5)) {{ store wrong = 1; }} *n += 1; }} }}\n\
+             {form} plain {on} {{ lock n = next {{ if *n != 1 && *n != 4 {{ store wrong = 1; }} *n += 1; }} }}\n\
+             proc p {{\n    {hand} take(18446744073709551615);\n    {hand} {plain};\n    lock n = next until *n >= 2 {{ }}\n    {hand} take(72057594037927936);\n    {hand} take(5);\n    \
+             lock n = next until *n >= 4 {{ }}\n    {hand} {plain};\n}}\ninvariant in_order: wrong == 0;\ninvariant never_all: *next < 5;\n"
+        );
+        let file = scratch(&format!("{form}_order.dg"), &source);
+        let (code, text) = run(&["check", file.to_str().unwrap()]);
+        assert_eq!(code, 1, "{form}: {text}");
+        assert!(text.contains("INVARIANT VIOLATED: `never_all`") && !text.contains("VIOLATED: `in_order`"), "{form}: {text}");
+    }
+}
+
+#[test]
+fn a_word_of_the_host_names_at_most_255_jobs_or_condition_variables() {
+    // The 256th would have the number 256, of which an entry keeps 0: it would run as no job at all.
+    for (form, host, on, hand) in [("job", "pool work threads 1 queue 1;", "on work", "submit"), ("callback", "events keeper capacity 1;", "on keeper", "fire")] {
+        for count in [255, 256] {
+            let plain = if form == "job" { "()" } else { "" };
+            let items: String = (1..=count).map(|k| format!("{form} j{k} {on} {{ store got = {k}; }}\n")).collect();
+            let file = scratch(&format!("{form}_{count}.dg"), &format!("{host}\nshared got: u64 = 0;\n{items}proc p {{ {hand} j{count}{plain}; }}\ninvariant unseen: got == 0;\ninvariant right: got == 0 || got == {count};\n"));
+            let (code, text) = run(&["check", file.to_str().unwrap()]);
+            if count == 255 {
+                assert_eq!(code, 1, "{form}: {text}");
+                assert!(text.contains("INVARIANT VIOLATED: `unseen`") && !text.contains("VIOLATED: `right`"), "{form}: {text}");
+            } else {
+                assert_eq!(code, 4, "{form}: {text}");
+                assert!(text.contains("more than 255") && text.contains("`j256` is one too many"), "{form}: {text}");
+            }
+        }
+    }
+    let variables: String = (1..=256).map(|k| format!("condvar c{k};\n")).collect();
+    let file = scratch("condvars_256.dg", &format!("{variables}shared m: Mutex<bool> = false;\nproc w {{ lock g = m {{ wait c256 until *g; }} }}\n"));
+    let (code, text) = run(&["check", file.to_str().unwrap()]);
+    assert_eq!(code, 4, "{text}");
+    assert!(text.contains("`c256` is one too many"), "{text}");
 }

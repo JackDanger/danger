@@ -338,7 +338,8 @@ of at most `Q` jobs waiting. `submit` adds a job to the queue. When the queue is
 rejected: `submit JOB(e);` breaks an assertion named `CANNOT_SCHEDULE_TASK`, and
 `let ok = submit JOB(e);` makes `ok` false, an outcome the model must handle. `join POOL;` waits
 until no job is queued and none runs. A worker takes jobs in the order they were queued. A job's
-argument is one integer, `x: u64` or a smaller unsigned type.
+argument is one integer, `x: u64` or a smaller unsigned type, and the job gets every bit of it. A pool
+has at most 255 jobs, `events` at most 255 callbacks and a program at most 255 condition variables.
 
 The pool's workers are `NAME_worker[0..T]`, interchangeable in `danger check`, and `T` may be a param.
 The compiler states the pool's own accounting as two lemmas that `danger prove` proves with the model:
