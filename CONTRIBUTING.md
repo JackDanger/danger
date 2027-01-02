@@ -59,7 +59,7 @@ Before editing `.rt` or `.antt` files, read `rattle/skills/rattle/SKILL.md` and 
 - **Prove it, don't argue it.** If you're unsure whether part of the language works, write a proof in `proofs/` and run it. If it depends on outside behavior, like what LLVM emits, run the tool to check.
 - **Every example states its verdicts in `expect` lines.** `scripts/verify.sh` checks them.
 - **Never make release binaries slower.** Give up a little compile time first.
-- **Work on `main`.** Pull with `--rebase` often and push after each commit. Use a branch only for experiments you might throw away.
+- **Work on `main`.** Pull with `--rebase` often and push after each commit. Run `scripts/lint.sh` first: it is what CI runs, with the Rust version that CI pins, and it compiles every test. Use a branch only for experiments you might throw away.
 - **Keep the loop fast.** A slow step is a bug. If something is slow twice, measure it and fix it.
 
 ## License
