@@ -15,6 +15,18 @@ use crate::lexer::{Kind, Token};
 
 const MAX_STATES: usize = 16_384;
 
+/// `n` cast to `ty`, where that keeps its value. This engine has no numbers that wrap.
+fn kept_by(n: i128, ty: &str) -> Result<i128, String> {
+    let (signed, width) = (ty.starts_with('i'), ty.get(1..).unwrap_or_default());
+    let width: u32 = match width {
+        "size" => 64,
+        "8" | "16" | "32" | "64" if ty.starts_with(['i', 'u']) => width.parse().map_err(|_| "a width")?,
+        _ => return Err(format!("a cast to `{ty}`")),
+    };
+    let (least, most) = if signed { (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1) } else { (0, (1i128 << width) - 1) };
+    if (least..=most).contains(&n) { Ok(n) } else { Err(format!("a cast to `{ty}` that changes the value")) }
+}
+
 /// Whether this program uses process-location invariants (`proc[i].at(label)`).
 pub(super) fn supports(program: &Program) -> bool {
     if program.invariants.is_empty()
@@ -136,20 +148,16 @@ fn collect_default_locals(body: &[Stmt], locals: &mut BTreeMap<String, Val>) {
     }
 }
 
+/// Moves on to where the search stops: at each label, also one that another label or the end follows.
 fn advance_markers(code: &[Instr], ps: &mut ProcState) {
-    loop {
-        match &code[ps.pc] {
-            Instr::Label(lbl) => {
-                ps.label = Some(lbl.clone());
-                ps.pc += 1;
-            }
-            Instr::Done => {
-                ps.done = true;
-                ps.label = None;
-                break;
-            }
-            _ => break,
+    ps.label = None;
+    match &code[ps.pc] {
+        Instr::Label(lbl) => {
+            ps.label = Some(lbl.clone());
+            ps.pc += 1;
         }
+        Instr::Done => ps.done = true,
+        _ => {}
     }
 }
 
@@ -368,8 +376,8 @@ impl<'a> Parser<'a> {
         }
         let mut val = self.eval_primary(state, locals, variants)?;
         if self.eat("as") {
-            let _ty = self.bump().ok_or("expected type after as")?;
-            val = Val::Int(val.as_int()?);
+            let ty = self.bump().ok_or("expected type after as")?;
+            val = Val::Int(kept_by(val.as_int()?, &ty.text)?);
         }
         Ok(val)
     }
@@ -712,9 +720,10 @@ pub(super) fn explore_and_prove(program: &Program) -> Result<Explored, String> {
                             break;
                         }
                     }
-                    Instr::Label(lbl) => {
-                        next.procs[pidx].label = Some(lbl.clone());
-                        next.procs[pidx].pc = pc + 1;
+                    Instr::Label(_) => {
+                        advance_markers(&cp.code, &mut next.procs[pidx]);
+                        stepped = true;
+                        break;
                     }
                     Instr::Aux(tokens) => {
                         let mut locals = std::mem::take(&mut next.procs[pidx].locals);
