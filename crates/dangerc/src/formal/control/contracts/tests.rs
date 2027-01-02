@@ -351,58 +351,30 @@ fn trivial_ensures(x: u64) -> u64 {
     );
 }
 
+/// The theorem says `x = x`, and the contract is false.
 #[test]
-fn antt_proof_fallback_passes_zero_axiom_and_enables_dg_summary() {
-    let dir = std::env::temp_dir().join(format!(
-        "danger-antt-bridge-ok-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+fn a_theorem_about_something_else_proves_no_contract() {
+    let dir = std::env::temp_dir().join(format!("danger-antt-bridge-other-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let antt_file = dir.join("HeapClamp.antt");
     std::fs::write(
-        &antt_file,
-        "from Prim.Native.Nat use ℕ\nfrom std.Path use refl, ◌≡◌\n\npub heap_clamp_ok : (x : ℕ) → x ≡ x\nheap_clamp_ok x = refl\n",
+        dir.join("Same.antt"),
+        "from Prim.Native.Nat use ℕ\nfrom std.Path use refl, ◌≡◌\n\npub same : (x : ℕ) → x ≡ x\nsame x = refl\n",
     )
     .expect("write antt");
-    let dg_path = dir.join("model.dg");
-    let src = r#"
-#[requires(x <= 100)]
-#[ensures(|r| r <= 10)]
-#[antt_proof("HeapClamp.antt::heap_clamp_ok")]
-fn heap_clamp(x: u64) -> u64 {
-    let boxed = Box::new(x);
-    if *boxed > 10 { 10 } else { *boxed }
-}
-
-shared out: u64 = 0;
-
-proc worker {
-    let v: u64 = load out;
-    if v <= 100 {
-        let c: u64 = heap_clamp(v);
-        store out = c;
-    }
-}
-
-invariant bounded_out: out <= 10;
-"#;
-    let prog = parse_prog(src);
-    let (findings, _) = super::super::settle("test", &dg_path, &prog, &[], Vec::new(), false, false);
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let cert_finding = findings
-        .iter()
-        .find(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "contract::heap_clamp"))
-        .unwrap_or_else(|| panic!("expected contract::heap_clamp pass certificate: {findings:?}"));
-    assert!(
-        cert_finding.message.contains("proved via AnTT (0 axioms, 0 holes"),
-        "unexpected AnTT certificate message: {}",
-        cert_finding.message
+    let prog = parse_prog(
+        r#"
+#[ensures(|r| r == 2)]
+#[antt_proof("Same.antt::same")]
+fn f(x: u64) -> u64 { let b = Box::new(x); *b }
+"#,
     );
+    let report = verify_at("other", &dir.join("m.rs"), &prog, &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(report.proved.is_empty(), "{:?}", report.results);
     assert!(
-        findings.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "bounded_out")),
-        "expected invariant `bounded_out` proved via AnTT-backed modular summary: {findings:?}"
+        matches!(&report.results[0].verdict, ContractVerdict::Undecided { reason, .. } if reason.contains("does not compare")),
+        "{:?}",
+        report.results
     );
 }
 

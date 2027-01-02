@@ -31,7 +31,7 @@ use super::eval::{ActiveContract, Eval, Function, Kind as SiteKind, State, Ty, V
 use super::solver::{self, number, Ask, Halt, Meter, Solver, Verdict};
 use super::steps::populate_world;
 use super::term::{signed, Set, Terms, T};
-use crate::ast::{AnttProofRef, ContractClause, FnContract, Program};
+use crate::ast::{AnttProofRef, ContractClause, Program};
 use crate::formal::antt::{self, ProofBridgeResult};
 use crate::formal::claims::Subject;
 use crate::formal::{Arithmetic, Certificate, Engine, Finding, MemoryOrder, ParamScope};
@@ -64,17 +64,6 @@ pub(super) fn is_proved(name: &str) -> bool {
     PROVED.with(|cell| cell.borrow().contains(name))
 }
 
-/// How a contracted function was proved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ContractProofMethod {
-    Smt,
-    AnTT {
-        file: String,
-        theorem: String,
-        kernel_checked: bool,
-    },
-}
-
 /// Outcome of verifying a single contracted function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractVerdict {
@@ -84,7 +73,6 @@ pub enum ContractVerdict {
         decreases: usize,
         vacuous_requires: bool,
         inferred: Vec<(u32, String)>,
-        method: ContractProofMethod,
     },
     Broken {
         kind: &'static str,
@@ -146,8 +134,7 @@ pub fn verify_at(
             let reason = halt.to_string();
             for (name, line) in contracted {
                 if let Some(proof_ref) = fn_antt_proof(program, &name) {
-                    let contract = fn_contract(program, &name);
-                    let verdict = verify_antt_fallback(source_path, &contract, &proof_ref);
+                    let verdict = verify_antt_fallback(source_path, &proof_ref);
                     record_verdict(&mut report, module, program, selected, name, line, verdict);
                     continue;
                 }
@@ -210,7 +197,7 @@ fn record_verdict(
 ) {
     let id = claim_id(&name);
     match &verdict {
-        ContractVerdict::Proved { requires, ensures, decreases, vacuous_requires, inferred, method } => {
+        ContractVerdict::Proved { requires, ensures, decreases, vacuous_requires, inferred } => {
             report.proved.insert(name.clone());
             let mut clauses = Vec::new();
             if *requires > 0 {
@@ -228,19 +215,7 @@ fn record_verdict(
             } else {
                 clauses.join(", ")
             };
-            let msg = match method {
-                ContractProofMethod::Smt => {
-                    format!("contract `{name}`: proved for all inputs ({summary})")
-                }
-                ContractProofMethod::AnTT { file, theorem, kernel_checked } => {
-                    let badge = if *kernel_checked {
-                        "proved via AnTT (0 axioms, 0 holes, kernel-checked)"
-                    } else {
-                        "proved via AnTT (0 axioms, 0 holes)"
-                    };
-                    format!("contract `{name}`: {badge} [`{file}::{theorem}`] ({summary})")
-                }
-            };
+            let msg = format!("contract `{name}`: proved for all inputs ({summary})");
             report.findings.push(Finding {
                 module: module.to_owned(),
                 analysis: "contract",
@@ -356,33 +331,20 @@ pub(super) fn find_contracted_item(program: &Program, name: &str) -> Option<crat
         .map(|(_, _, item)| item)
 }
 
-fn fn_contract(program: &Program, name: &str) -> FnContract {
-    find_contracted_item(program, name)
-        .map(|i| i.contract)
-        .expect("contracted fn exists")
-}
-
 fn fn_antt_proof(program: &Program, name: &str) -> Option<AnttProofRef> {
     find_contracted_item(program, name).and_then(|i| i.contract.antt_proof)
 }
 
 fn verify_antt_fallback(
     source_path: &Path,
-    contract: &FnContract,
     proof_ref: &AnttProofRef,
 ) -> ContractVerdict {
     match antt::verify_contract_proof(source_path, &proof_ref.path, &proof_ref.theorem) {
-        ProofBridgeResult::Verified { kernel_checked, file, theorem } => ContractVerdict::Proved {
-            requires: contract.requires.len(),
-            ensures: contract.ensures.len(),
-            decreases: contract.decreases.len(),
-            vacuous_requires: false,
-            inferred: Vec::new(),
-            method: ContractProofMethod::AnTT {
-                file: file.display().to_string(),
-                theorem,
-                kernel_checked,
-            },
+        // Nothing compares what the theorem states with what the contract does, so it may be about
+        // something else, and it settles nothing until something does.
+        ProofBridgeResult::Verified { file, theorem, .. } => ContractVerdict::Undecided {
+            reason: format!("the theorem `{}::{theorem}` holds, but Danger does not compare what it states with this contract", file.display()),
+            cause: None,
         },
         ProofBridgeResult::Rejected { reason } => ContractVerdict::Broken {
             kind: "antt_proof",
@@ -630,8 +592,7 @@ fn verify_one(
     };
     if matches!(smt_verdict, ContractVerdict::Undecided { .. }) {
         if let Some(proof_ref) = fn_antt_proof(program, name) {
-            let contract = fn_contract(program, name);
-            return verify_antt_fallback(source_path, &contract, &proof_ref);
+            return verify_antt_fallback(source_path, &proof_ref);
         }
     }
     smt_verdict
@@ -882,12 +843,19 @@ fn verify_attempt(
     // 5b. Check body overflow and panic sites (excluding sites already covered by call_obligations).
     let obligation_whens: BTreeSet<T> = call_obligations.iter().map(|o| o.when).collect();
     for site in req_sites.iter().chain(&body_sites).chain(&ens_sites) {
-        if !site.kind.ends() || obligation_whens.contains(&site.when) {
+        if obligation_whens.contains(&site.when) {
             continue;
         }
         let check_when = eval.terms.and(&[pre, site.when]);
         match ask_sat(eval.terms, z3, &base_assumptions, Some(check_when), &param_leaves, &ret_leaves, meter) {
             Ok(Verdict::Unsat) => {}
+            // The proof does not say what this code does, so the run that it found may be none.
+            Ok(Verdict::Sat) if !site.kind.ends() => {
+                return ContractVerdict::Undecided {
+                    reason: format!("line {} may panic or overflow in code that the proof does not follow, such as what `println!` shows", site.line),
+                    cause: None,
+                };
+            }
             Ok(Verdict::Sat) => {
                 let cex = extract_counterexample(z3, eval.terms, &param_leaves, &[], &[], None);
                 let kind = if site.kind == SiteKind::Overflow { "overflow" } else { "panic" };
@@ -951,7 +919,6 @@ fn verify_attempt(
         decreases: f.contract.decreases.len(),
         vacuous_requires,
         inferred: search.map(|s| s.selected.clone()).unwrap_or_default(),
-        method: ContractProofMethod::Smt,
     }
 }
 
@@ -1240,7 +1207,7 @@ fn collect_fn_obligations(
     let obligation_whens: BTreeSet<T> = call_obligations.iter().map(|o| o.when).collect();
     let mut site_idx = 0usize;
     for site in req_sites.iter().chain(&body_sites).chain(&ens_sites) {
-        if !site.kind.ends() || obligation_whens.contains(&site.when) {
+        if obligation_whens.contains(&site.when) {
             continue;
         }
         let check_when = eval.terms.and(&[pre, site.when]);
