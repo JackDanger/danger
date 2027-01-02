@@ -62,6 +62,10 @@ Where one does not hold yet, the gap is a request below.
   and an overflow unwind with a `String` (`panic_from_core` in `std/src/rt.rt`). Rust gives a `&'static str`
   when the text is fixed, and its text for an index or a range names the numbers. Done when
   `unwind_payloads.rs` covers each, and prints what rustc's build does.
+- **Unwind out of an `async` function on Rattle's back ends.** With `panic = "unwind"`, a panic in a future's `poll`
+  aborts there and unwinds with LLVM: `codegen/baseline/src/unwind.rt` and `arm64/src/emit.rt` make
+  `Role::LeavesPoll` a barrier. They have to finish the future and drop what it holds, as `polling_call` in
+  `mir-llvm/src/emit/unwinding.rs` does. Done when `ASYNC_ABORTS` in `crates/dangerc/tests/unwinding.rs` is empty.
 - **Unwind out of every library callback.** With `panic = "unwind"`, a panic of a program's closure or impl aborts
   the program where the library's `unsafe` code calls it: `sort_by`
   (`tools/mir-llvm/tests/programs/unwind_std_sort_by.rs`), `Vec::clone`, `dedup_by_key`, `array::from_fn`, the

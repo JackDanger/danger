@@ -4,6 +4,7 @@
 //! prints the same and exits with the same status. A file `NAME.status` beside a program says that it
 //! aborts on purpose, as `docs/unwinding.md` lists, and holds its status: then every back end has to
 //! stop there, and to print until there what rustc's build prints.
+//! A Cargo package asks in its `Cargo.toml`, and then its futures unwind too.
 //!
 //! It needs a Rattle toolchain, and clang and lld for `llvm`, so it runs only when asked:
 //! `cargo test --release --test unwinding -- --ignored --nocapture`. `BACKENDS` limits it to some of
@@ -24,8 +25,110 @@ use std::process::{Command, Output};
 const ATTRIBUTE: &str = "#![panic(unwind)]";
 const STOPPED: &str = "fatal runtime error: the panic reached a function that it can't unwind through, aborting";
 const TIMED_OUT: i32 = 124;
+const ABORTED: i32 = 128 + 4;
 const BACKENDS: [&str; 4] = ["rattle", "fast", "rattle-o3", "llvm"];
 const TARGETS: [&str; 2] = ["x86-64", "aarch64"];
+
+/// The back ends on which a panic in a future aborts, as `docs/unwinding.md` says.
+const ASYNC_ABORTS: [&str; 3] = ["rattle", "fast", "rattle-o3"];
+
+const MANIFEST: &str = r#"[package]
+name = "futures"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.danger]
+panic = "unwind"
+
+[workspace]
+"#;
+
+const FUTURES: &str = r#"use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::{pin, Pin};
+use std::task::{Context, Poll, Waker};
+
+struct Noisy(&'static str);
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+struct Later(bool);
+
+impl Future for Later {
+    type Output = u32;
+
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u32> {
+        if std::mem::replace(&mut self.0, true) { Poll::Ready(1) } else { Poll::Pending }
+    }
+}
+
+fn fail() -> u32 {
+    if std::hint::black_box(true) {
+        panic!("in a poll");
+    }
+    1
+}
+
+async fn leaf() -> u32 {
+    let _leaf = Noisy("leaf");
+    fail()
+}
+
+async fn nested() -> u32 {
+    let _first = Noisy("first");
+    let _second = Noisy("second");
+    leaf().await + 1
+}
+
+async fn generic<F: Future<Output = u32>>(inner: F) -> u32 {
+    let _around = Noisy("around");
+    inner.await + 1
+}
+
+async fn suspended() -> u32 {
+    let _held = Noisy("held");
+    let n = Later(false).await;
+    let _after = Noisy("after");
+    n + nested().await
+}
+
+fn early(n: u32) -> Option<u32> {
+    if std::hint::black_box(n) == 0 { None } else { Some(fail()) }
+}
+
+async fn returns(n: u32) -> u32 {
+    let _returns = Noisy("returns");
+    match early(n) {
+        None => return 7,
+        Some(n) => n + Later(true).await,
+    }
+}
+
+fn run(name: &str, task: impl Future<Output = u32>) {
+    println!("{name}:");
+    let mut task = pin!(task);
+    let caught = catch_unwind(AssertUnwindSafe(|| loop {
+        if let Poll::Ready(value) = task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            return value;
+        }
+        println!("pending");
+    }));
+    println!("{name}: {:?}", caught.ok());
+}
+
+fn main() {
+    run("returns early", returns(0));
+    run("returns", returns(1));
+    run("leaf", leaf());
+    run("nested", nested());
+    run("generic", generic(nested()));
+    run("suspended", suspended());
+}
+"#;
 
 /// The status that a shell gives a program that ended so.
 fn status(ended: &Output) -> i32 {
@@ -86,7 +189,7 @@ fn reference(root: &Path, text: &str) -> Output {
     run(&Command::new(program))
 }
 
-/// Builds `source` as `backend` does. `fast` is the development compiler that stays and builds
+/// Builds `source`, a file or a package, as `backend` does. `fast` is the development compiler that stays and builds
 /// each next program as an edit of the last, and `rattle` is a run of it for each.
 fn build(source: &Path, program: &Path, backend: &str, target: &str) -> Result<(), String> {
     let mut danger = start::with_toolchain();
@@ -136,6 +239,26 @@ fn a_panic_unwinds_alike_on_every_back_end() {
                 fs::write(&source, text).unwrap();
                 failures.extend(compare(name, &source, backend, target, &wanted, *stated));
             }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+    assert!(failures.is_empty(), "{} builds differ:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+#[ignore = "needs a Rattle toolchain"]
+fn a_panic_leaves_a_package_s_futures() {
+    let root = folder("unwinding-futures");
+    let package = root.join("futures");
+    fs::create_dir_all(package.join("src")).unwrap();
+    fs::write(package.join("Cargo.toml"), MANIFEST).unwrap();
+    fs::write(package.join("src/main.rs"), FUTURES).unwrap();
+    let wanted = reference(&root, FUTURES);
+    let mut failures = Vec::new();
+    for backend in backends::chosen("BACKENDS", &BACKENDS) {
+        let stated = ASYNC_ABORTS.contains(&backend).then_some(ABORTED);
+        for target in backends::chosen("TARGETS", &TARGETS) {
+            failures.extend(compare("futures", &package, backend, target, &wanted, stated));
         }
     }
     fs::remove_dir_all(root).unwrap();

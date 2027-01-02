@@ -231,9 +231,11 @@ const LIBRARY: [&str; 7] = ["core", "os", "access", "heap", "global", "alloc", "
 
 /// The part of a future's `poll` that waits for another: the call of that one's `poll`, and what
 /// follows it, `Assign(tag, VariantOf(polled)); Switch(tag, [pending, ..])`. `lower`'s `suspend` writes
-/// it. Gives how the pending arm saves this future's values, up to its result and `Return`.
-fn saving_after(rest: &[Statement]) -> Option<&[Statement]> {
-    let [Statement::Call(polled, FunctionRef::Method(..), _), Statement::Assign(tag, Rvalue::VariantOf(Operand::Copy(of))), Statement::Switch(Operand::Copy(on), arms, _), ..] =
+/// it, and the call names a function where the other future's type is known. Gives how the pending arm
+/// saves this future's values, up to its result and `Return`. Its last step stores a state that isn't
+/// the `finished` one, which tells it from a source's own `match` that returns.
+fn saving_after(rest: &[Statement], finished: u32) -> Option<&[Statement]> {
+    let [Statement::Call(polled, _, _), Statement::Assign(tag, Rvalue::VariantOf(Operand::Copy(of))), Statement::Switch(Operand::Copy(on), arms, _), ..] =
         rest
     else {
         return None;
@@ -243,7 +245,8 @@ fn saving_after(rest: &[Statement]) -> Option<&[Statement]> {
     else {
         return None;
     };
-    (of == polled && on == tag && returned == result && matches!(saving.last(), Some(Statement::Store(..)))).then_some(saving)
+    let waits = matches!(saving.last(), Some(Statement::Store(_, Operand::Constant(_, state))) if *state != u128::from(finished));
+    (of == polled && on == tag && returned == result && waits).then_some(saving)
 }
 
 impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
@@ -378,8 +381,8 @@ impl<'m, 'b, 'p> FunctionEmitter<'m, 'b, 'p> {
         }
         let Some(call @ Statement::Call(..)) = rest.first() else { return Ok(None) };
         if self.unwinding.tail_depth == 0
-            && matches!(self.unwinding.leaving, Leaving::Poll { .. })
-            && let Some(saving) = saving_after(rest)
+            && let Leaving::Poll { finished, .. } = self.unwinding.leaving
+            && let Some(saving) = saving_after(rest, finished)
         {
             self.polling_call(call, saving)?;
             return Ok(Some(1));

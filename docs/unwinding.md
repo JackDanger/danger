@@ -43,9 +43,10 @@ frame aborts.
   arguments and else a `String`. A panic of the library's core, such as
   `unwrap()` on `None` or an overflow, always carries a `String`, where
   Rust's is a `&'static str` for a fixed text. It runs the panic hook.
-- **Your crates' `unsafe` code unwinds,** and so do `async` functions, with
-  the setting in `Cargo.toml`. rustc makes the same demand of that code: any
-  call in it may unwind. With `#![panic(unwind)]` alone, a function with
+- **Your crates' `unsafe` code unwinds,** with the setting in `Cargo.toml`,
+  and with `--backend llvm` so do `async` functions. On Rattle's native
+  backends a panic in an `async` function aborts. rustc makes the same demand
+  of `unsafe` code: any call in it may unwind. With `#![panic(unwind)]` alone, a function with
   `unsafe` aborts the panic instead.
 - **Some of the standard library still aborts,** where a callback runs while
   the library's own `unsafe` code has a structure open: some `sort_by` calls,
