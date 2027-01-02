@@ -59,8 +59,8 @@ fn prove_proves_no_run_takes_a_transition_whose_guard_is_false() {
 fn the_lowering_refuses_what_the_cell_does_not_allow() {
     let base = "shared m: Mutex<bool> level 5 = false;\ncell c guarded by m { var n: u64 = 0; transition bump() notifies all { n = n + 1; } wait moved(seen: u64) until n != seen; }\ncell a { var on: bool = false; transition set() { on = true; } }\n";
     for (body, said) in [
-        ("proc p { c.bump(); }", "is in a `lock .. = m { .. }` block"),
-        ("proc p { let x: u64 = c.n; }", "is in a `lock .. = m { .. }` block"),
+        ("proc p { c.bump(); }", "is outside a `lock .. = m { .. }` block: the cell is guarded by `m`"),
+        ("proc p { let x: u64 = c.n; }", "is outside a `lock .. = m { .. }` block: the cell is guarded by `m`"),
         ("proc p { store a.on = true; }", "is written only by the transitions of cell `a`"),
         ("proc p { a.on = true; }", "is written only by the transitions of cell `a`"),
         ("proc p { a.nope(); }", "has no transition `nope`"),

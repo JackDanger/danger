@@ -1438,7 +1438,7 @@ impl Writer<'_> {
                 if under_guard() {
                     Ok(())
                 } else {
-                    Err(Error::at(line, format!("{what} of cell `{}` is in a `lock .. = {} {{ .. }}` block: the cell is guarded by it", cell.name, cell.guarded.as_deref().unwrap_or(""))))
+                    Err(Error::at(line, format!("{what} of cell `{}` is outside a `lock .. = {} {{ .. }}` block: the cell is guarded by `{}`, so take it in one", cell.name, cell.guarded.as_deref().unwrap_or(""), cell.guarded.as_deref().unwrap_or(""))))
                 }
             };
             // A var, read.
