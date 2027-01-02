@@ -810,8 +810,8 @@ and time it took. An attempt that spends its whole limit is where a slow proof l
 starts with `open:` names a claim that an attempt could not prove, and the step at which it failed.
 
 A proof by cases also answers for the built-in claims. `panic` and `overflow`
-are proved when no step of any case can panic or overflow, from a state where
-the claims hold. That is every reachable state, and only once every claim is
+are proved when no step or guard of any case can panic or overflow, from a state
+where the claims hold. That is every reachable state, and only once every claim is
 proved. Where z3 gives up on all the sites of a step at once, the sites are
 asked about 32 at a time, and each group is halved where it still gives up.
 `deadlock` holds by construction: each step is one action under one lock.

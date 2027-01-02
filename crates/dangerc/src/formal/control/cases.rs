@@ -10,6 +10,8 @@
 //! be all of the action's steps, so a cover that fails leaves every claim unproved.
 //!
 //! A claim holds in a state only if reading it there neither panics nor overflows.
+//! Nothing is taken for granted about the overflows of a guard or a split word: a guard reads what its
+//! words wrap to, and whether anything overflows is a claim of its own.
 //!
 //! What fails is shown as a counterexample to induction: the state before, the case that steps,
 //! and what the step changes. It is not known to be reachable; it names a fact the claims lack.
@@ -181,6 +183,16 @@ fn sound(system: &System<'_>, terms: &mut Terms, on: (&State, Option<&State>), g
     Ok((terms.and(&all), over))
 }
 
+/// That a step whose guard is `tokens` cannot be taken from `state`: the guard is false there, and
+/// reading it neither panics nor overflows.
+fn disabled(system: &System<'_>, terms: &mut Terms, tokens: &[Token]) -> Result<T, String> {
+    let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
+    let c = infer::claim(system, terms, (&system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])).map_err(|r| r.what)?;
+    let any: Vec<T> = [c.holds].into_iter().chain(c.overflows.iter().chain(&c.spared).chain(&c.panics).map(|s| s.when)).collect();
+    let any = terms.or(&any);
+    Ok(terms.not(any))
+}
+
 /// Proves the claims of `program` with the variants `selected` on by the cases of `plan`, and that no
 /// step panics, and with `overflows` that none overflows either.
 pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &str, overflows: bool) -> Result<Outcome, String> {
@@ -236,6 +248,7 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
 
     // The covers of the splits, from the claims that hold at the start.
     let mut covers = Vec::new();
+    let (mut guard_overflows, mut guard_unknown) = (Vec::new(), Vec::new());
     let mut alive: Vec<bool> = fates.iter().map(Option::is_none).collect();
     let mut rounds = 0;
     let mut panics = Vec::new();
@@ -248,6 +261,8 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
     loop {
         rounds += 1;
         covers.clear();
+        guard_overflows.clear();
+        guard_unknown.clear();
         let mut base_terms = Terms::default();
         let base_system = built(&base, selected, &mut base_terms)?;
         let base_assumed = assumed(&base_system, &mut base_terms, &base_system.state, &goals, &alive)?;
@@ -264,23 +279,35 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             for cover in &plan.covers {
                 let tokens = predicate(&cover.outside);
                 let goal = Goal { name: "cover", line: cover.line, expr: &tokens, step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
-                let outside = infer::claim(&base_system, &mut cover_terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
-                let inside = cover_terms.not(outside.holds);
-                let extra: Vec<T> = outside.overflows.iter().map(|s| cover_terms.not(s.when)).collect();
+                let outside = infer::claim(&base_system, &mut cover_terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Wraps, (&Keys::new(), &[])).map_err(|r| r.what)?;
                 let words = shown(&base_system, &mut cover_terms, &base_system.state, spec);
-                match witness_in_scope(&mut z3, &cover_terms, &base_assumed, &mut cover_declared, &extra, inside, &words, words.len())? {
-                    None => {}
-                    Some(Ok(values)) => covers.push((cover.shown.clone(), cover.split.clone(), Ok(nonzero(&words, &values)))),
-                    Some(Err(())) => {
-                        let mut cover_given = base_assumed.clone();
-                        cover_given.extend_from_slice(&extra);
-                        let fallback = witness_fresh(&mut z3, &cover_terms, &cover_given, inside, &words, words.len())?;
-                        recover_scope(&mut z3, &cover_terms, &base_assumed, &mut cover_declared)?;
-                        match fallback {
-                            None => {}
-                            Some(Ok(values)) => covers.push((cover.shown.clone(), cover.split.clone(), Ok(nonzero(&words, &values)))),
-                            Some(Err(())) => covers.push((cover.shown.clone(), cover.split.clone(), Err("z3 gave up on it".into()))),
-                        }
+                let mut ask = |terms: &Terms, never: T| -> Result<Option<Before>, String> {
+                    let mut answer = witness_in_scope(&mut z3, terms, &base_assumed, &mut cover_declared, &[], never, &words, words.len())?;
+                    if matches!(answer, Some(Err(()))) {
+                        answer = witness_fresh(&mut z3, terms, &base_assumed, never, &words, words.len())?;
+                        recover_scope(&mut z3, terms, &base_assumed, &mut cover_declared)?;
+                    }
+                    Ok(answer.map(|a| a.map(|values| nonzero(&words, &values)).map_err(|()| "z3 gave up on it".to_owned())))
+                };
+                let inside = cover_terms.not(outside.holds);
+                if let Some(before) = ask(&cover_terms, inside)? {
+                    covers.push((cover.shown.clone(), cover.split.clone(), before));
+                }
+                if !outside.panics.is_empty() {
+                    let fine: Vec<T> = outside.panics.iter().map(|s| cover_terms.not(s.when)).collect();
+                    let fine = cover_terms.and(&fine);
+                    if let Some(before) = ask(&cover_terms, fine)? {
+                        let why = before.map_or_else(|why| why, |at| format!("its guard or a split word may panic, from a state where every claim holds: {}", at.iter().map(|(n, v)| format!("{n} = {v}")).collect::<Vec<_>>().join(", ")));
+                        covers.push((cover.shown.clone(), cover.split.clone(), Err(why)));
+                    }
+                }
+                if overflows && !outside.overflows.is_empty() {
+                    let fine: Vec<T> = outside.overflows.iter().map(|s| cover_terms.not(s.when)).collect();
+                    let fine = cover_terms.and(&fine);
+                    match ask(&cover_terms, fine)? {
+                        None => {}
+                        Some(Ok(before)) => guard_overflows.push(Cti { step: cover.shown.clone(), before, changed: Vec::new(), wraps: true, rescued: Vec::new() }),
+                        Some(Err(_)) => guard_unknown.push(cover.shown.clone()),
                     }
                 }
             }
@@ -581,6 +608,10 @@ pub(crate) fn prove(program: &Program, selected: &[String], plan: &Plan, spec: &
             }
         }
     }
+    if overflowed_ctis.is_empty() {
+        overflowed_ctis = guard_overflows;
+    }
+    unknown_overflows.extend(guard_unknown);
     Ok(Outcome { claims, covers, panics, overflows: overflowed_ctis, unknown_panics, unknown_overflows, settled, notes, gave_up, largest_giveup })
 }
 
@@ -822,10 +853,7 @@ fn run_batched_case(
     }
     if let Some(tokens) = enabled {
         let mut terms = base_terms.clone();
-        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
-        let c = infer::claim(base_system, &mut terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
-        let extra: Vec<T> = c.overflows.iter().map(|s| terms.not(s.when)).collect();
-        let off = terms.not(c.holds);
+        let off = disabled(base_system, &mut terms, tokens)?;
         let (ez3, edeclared) = match enabled_z3 {
             Some(pair) => pair,
             None => {
@@ -839,7 +867,7 @@ fn run_batched_case(
                 enabled_z3.insert((ez3, edeclared))
             }
         };
-        if solver::labelled(&label, || refuted_in_scope(ez3, &terms, base_assumed, edeclared, &extra, off))? == Verdict::Unsat {
+        if solver::labelled(&label, || refuted_in_scope(ez3, &terms, base_assumed, edeclared, &[], off))? == Verdict::Unsat {
             out.vacuous = true;
             out.millis = started.elapsed().as_millis();
             return Ok(out);
@@ -954,10 +982,7 @@ fn case(
     }
     if let Some(tokens) = enabled {
         let mut terms = base_terms.clone();
-        let goal = Goal { name: "enabled", line: tokens.first().map_or(1, |t| t.line), expr: &tokens.to_vec(), step: false, lemma: false, helper: true, given: false, by: None, pre_all: false };
-        let c = infer::claim(base_system, &mut terms, (&base_system.state, None), &goal, Reading::Claim(Vec::new()), Overflow::Excluded, (&Keys::new(), &[])).map_err(|r| r.what)?;
-        let extra: Vec<T> = c.overflows.iter().map(|s| terms.not(s.when)).collect();
-        let off = terms.not(c.holds);
+        let off = disabled(base_system, &mut terms, tokens)?;
         let (ez3, edeclared) = match enabled_z3 {
             Some(pair) => pair,
             None => {
@@ -971,7 +996,7 @@ fn case(
                 enabled_z3.insert((ez3, edeclared))
             }
         };
-        if solver::labelled(&label, || refuted_in_scope(ez3, &terms, base_assumed, edeclared, &extra, off))? == Verdict::Unsat {
+        if solver::labelled(&label, || refuted_in_scope(ez3, &terms, base_assumed, edeclared, &[], off))? == Verdict::Unsat {
             out.vacuous = true;
             out.millis = started.elapsed().as_millis();
             return Ok(out);

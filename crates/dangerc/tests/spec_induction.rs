@@ -467,6 +467,16 @@ fn a_proof_by_cases_assumes_no_overflow_of_a_claim_away() {
 }
 
 #[test]
+fn a_proof_by_cases_takes_no_guard_or_split_word_to_be_free_of_overflow() {
+    let split = Dir::new("over-split", "spec S {\n    var x: u8 = 0;\n    action jump() when x == 0 { x = 100; }\n    var y: u8 = 0;\n    action odd() when x == 100 split on x + 200 in 200..204 { y = 1; }\n    invariant c: y == 0;\n}\n");
+    let text = split.prove(&[], 2);
+    assert!(text.contains("the split of `odd` on") && text.contains("does not cover its steps") && !text.contains("`c`: proved"), "{text}");
+    let reads = Dir::new("panic-guard", "spec S {\n    var x: u64 = 0;\n    var y: u64 = 0;\n    var m: [u8; 3] = [0; 3];\n    action jump() when x == 0 { x = 7; }\n    action odd() when x != 7 || m[x as usize] == 0 split on y in 0..3 { y = 1; }\n    invariant c: y <= 1;\n}\n");
+    let text = reads.prove(&[], 2);
+    assert!(text.contains("its guard or a split word may panic") && !text.contains("no step panics"), "{text}");
+}
+
+#[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";
     let text = Dir::new("saturating", model).prove(&[], 0);
