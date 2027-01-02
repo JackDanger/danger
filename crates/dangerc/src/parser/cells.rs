@@ -7,6 +7,7 @@
 //!     var V: bool | u8 .. u64 = INIT;
 //!     transition T(a: u64, ..) [when GUARD] [notifies all | one] { V = EXPR; if C { .. } else { .. } }
 //!     wait W(a: u64, ..) until PRED [unless S, ..] [for D];
+//!     budget B: V <= BOUND;                       also `<`: an invariant the C++ checks as the cell changes
 //! }
 //! stop S;                                         a cancellation or shutdown that ends the waits naming it
 //! anchor A;                                       a resource tasks and jobs use
@@ -31,6 +32,8 @@
 //! notifies that cell, so a waiter that checked the flag under the lock is asleep when the notify
 //! comes, and `NAME_lost_wakeup` says whether a stop leaves one asleep. An anchor is `shared __anchor_A: bool`,
 //! which `release A;` sets, and each task and job that captures it adds `invariant T_within_A`.
+//! A budget is `invariant B: CELL.V <= BOUND;`, and each call of an effect that a transition `counts`
+//! takes that transition first.
 
 use crate::diag::{Error, Result};
 use crate::lexer::{render, Kind, Token};
@@ -149,7 +152,38 @@ pub struct Transition {
     pub body: Vec<Stmt>,
     /// `notifies all` (true) or `notifies one` (false).
     pub notifies: Option<bool>,
+    /// `counts E`: each call of the effect `E` takes this transition first.
+    pub counts: Option<String>,
     pub line: u32,
+}
+
+/// `budget NAME: COUNTER <= BOUND;` (or `<`): a cost claim over the cell's vars, an invariant of the model
+/// that the C++ checks in each transition that changes what it reads.
+#[derive(Debug, Clone)]
+pub struct Budget {
+    pub name: String,
+    pub counter: String,
+    /// `<` rather than `<=`.
+    pub strict: bool,
+    pub bound: Expr,
+    pub line: u32,
+}
+
+impl Budget {
+    /// The vars of its cell that it reads.
+    pub fn reads(&self) -> Vec<String> {
+        let mut out = vec![self.counter.clone()];
+        self.bound.names(&mut out);
+        out
+    }
+
+    pub fn op(&self) -> &'static str {
+        if self.strict {
+            "<"
+        } else {
+            "<="
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +217,7 @@ pub struct Cell {
     pub vars: Vec<Var>,
     pub transitions: Vec<Transition>,
     pub waits: Vec<Wait>,
+    pub budgets: Vec<Budget>,
     pub words: usize,
     pub line: u32,
 }
@@ -592,7 +627,7 @@ fn cell_item(tokens: &[Token], i: usize, attrs: &[Token]) -> Result<(Cell, usize
     };
     let close = close_of(tokens, open).ok_or_else(|| Error::at(line, format!("{what}: `{{` without its `}}`")))?;
     let inner = &tokens[open + 1..close];
-    let mut cell = Cell { name: name.clone(), guarded, host: host_of(attrs, line, &what)?, vars: Vec::new(), transitions: Vec::new(), waits: Vec::new(), words: 0, line };
+    let mut cell = Cell { name: name.clone(), guarded, host: host_of(attrs, line, &what)?, vars: Vec::new(), transitions: Vec::new(), waits: Vec::new(), budgets: Vec::new(), words: 0, line };
     let mut k = 0;
     while k < inner.len() {
         let t = &inner[k];
@@ -626,13 +661,20 @@ fn cell_item(tokens: &[Token], i: usize, attrs: &[Token]) -> Result<(Cell, usize
                         head = rest;
                     }
                 }
+                let mut counts = None;
+                if let [c, e, rest @ ..] = head {
+                    if c.is("counts") && e.is_ident() {
+                        counts = Some(e.text.clone());
+                        head = rest;
+                    }
+                }
                 let guard = match head {
                     [] => None,
                     [w, g @ ..] if w.is("when") && !g.is_empty() => Some(parse_expr(g, line, false)?),
-                    _ => return Err(Error::at(line, format!("{twhat}: after its arguments, `when GUARD` and then `notifies all` or `notifies one`"))),
+                    _ => return Err(Error::at(line, format!("{twhat}: after its arguments, `counts EFFECT`, `when GUARD` and then `notifies all` or `notifies one`"))),
                 };
                 let body = body(&inner[bopen + 1..bclose], line)?;
-                cell.transitions.push(Transition { name: tn, args, guard, body, notifies, line });
+                cell.transitions.push(Transition { name: tn, args, guard, body, notifies, counts, line });
                 k = bclose + 1;
             }
             ("wait", Some(wn)) => {
@@ -666,7 +708,18 @@ fn cell_item(tokens: &[Token], i: usize, attrs: &[Token]) -> Result<(Cell, usize
                 cell.waits.push(Wait { name: wn, args, pred, timeout, unless, line });
                 k = end + 1;
             }
-            _ => return Err(Error::at(line, format!("{what} holds `var`, `transition` and `wait` items, not `{}`", t.text))),
+            ("budget", Some(bn)) => {
+                let end = next_at_depth(inner, k, &[";"]).ok_or_else(|| Error::at(line, "`budget NAME: COUNTER <= BOUND;` ends with `;`"))?;
+                let shape = format!("{what}: a budget is `budget {bn}: COUNTER <= BOUND;` (or `<`), `COUNTER` a var of the cell");
+                let (counter, strict, bound) = match &inner[k + 2..end] {
+                    [colon, v, op, bound @ ..] if colon.is(":") && v.is_ident() && (op.is("<=") || op.is("<")) && !bound.is_empty() => (v.text.clone(), op.is("<"), bound),
+                    _ => return Err(Error::at(line, shape)),
+                };
+                let bound = parse_expr(bound, line, false)?;
+                cell.budgets.push(Budget { name: bn, counter, strict, bound, line });
+                k = end + 1;
+            }
+            _ => return Err(Error::at(line, format!("{what} holds `var`, `transition`, `wait` and `budget` items, not `{}`", t.text))),
         }
     }
     Ok((cell, close + 1))
@@ -734,6 +787,27 @@ impl Cell {
                 }
             }
             check_body(&t.body, t.line, &of, &vars)?;
+            if t.counts.is_some() {
+                if !t.args.is_empty() {
+                    return Err(Error::at(t.line, format!("transition `{}.{}` counts an effect, and takes no arguments", self.name, t.name)));
+                }
+                if self.guarded.is_some() {
+                    return Err(Error::at(t.line, format!("transition `{}.{}` counts an effect, and its cell is guarded by a mutex: count in an atomic cell", self.name, t.name)));
+                }
+            }
+        }
+        for b in &self.budgets {
+            let bwhat = format!("budget `{}` of cell `{}`", b.name, self.name);
+            match vars.iter().find(|v| v.0 == b.counter) {
+                Some((_, Ty::Int(_))) => {}
+                _ => return Err(Error::at(b.line, format!("{bwhat}: `{}` is not an integer var of the cell: a budget bounds a counter", b.counter))),
+            }
+            let of = |n: &str| vars.iter().find(|v| v.0 == n).map(|v| v.1).or_else(|| param(n));
+            let claim = Expr::Bin(b.op(), Box::new(Expr::Name(b.counter.clone())), Box::new(b.bound.clone()));
+            if b.bound.ty(b.line, &of, &|_, _| None)? == Ty::Bool {
+                return Err(Error::at(b.line, format!("{bwhat}: its bound is an integer")));
+            }
+            claim.ty(b.line, &of, &|_, _| None)?;
         }
         Ok(())
     }
@@ -1094,6 +1168,9 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
         for w in &cell.waits {
             w.pred.names(&mut names);
         }
+        for b in &cell.budgets {
+            b.bound.names(&mut names);
+        }
         used_params.extend(names.into_iter().filter(|n| params.iter().any(|p| p.0 == *n)));
     }
     for cell in &emitted.cells {
@@ -1123,6 +1200,15 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
         }
     }
     emitted.params = params.iter().filter(|p| used_params.contains(&p.0)).cloned().collect();
+    // The budgets' names (what a counted effect's calls take first is written by `count_effects`).
+    let mut budgets = std::collections::BTreeSet::new();
+    for cell in &emitted.cells {
+        for b in &cell.budgets {
+            if !budgets.insert(b.name.clone()) {
+                return Err(Error::at(b.line, format!("`{}` names two budgets", b.name)));
+            }
+        }
+    }
     for w in &emitted.works {
         for a in &w.captures {
             if !emitted.anchors.iter().any(|x| x.name == *a) {
@@ -1151,6 +1237,13 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
             items.push_str(&format!("condvar {}; ", cell.name));
         }
     }
+    for cell in &emitted.cells {
+        for b in &cell.budgets {
+            let name = |n: &str| cell.var(n).map_or(n.to_string(), |v| read(cell, v, true));
+            let counter = read(cell, cell.var(&b.counter).expect("checked"), true);
+            items.push_str(&format!("invariant {}: {counter} {} {}; ", b.name, b.op(), b.bound.danger(&name, &|_, _| String::new())));
+        }
+    }
     for (c, t) in writer.refusable.borrow().iter() {
         items.push_str(&format!("aux __rf_{c}_{t}: bool = false; invariant {c}_{t}_refused: !__rf_{c}_{t}; "));
     }
@@ -1172,6 +1265,82 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
     }
     out.extend(toks(&items, line));
     Ok((out, emitted))
+}
+
+/// `transition T() counts E` of a cell `C`: each call of the effect `E` in a proc, task, job or callback, a
+/// statement `E(..);` or `let x: T = E(..);`, becomes `C.T(); E(..);`. Before the effects are lowered, so that
+/// what the call takes first is the cell's transition as `expand` writes it.
+pub fn count_effects(tokens: Vec<Token>) -> Result<Vec<Token>> {
+    if !tokens.iter().any(|t| t.is("counts")) {
+        return Ok(tokens);
+    }
+    let mut effects: Vec<String> = Vec::new();
+    // The effect, the cell and the transition that counts it.
+    let mut counted: Vec<(String, String, String, u32)> = Vec::new();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = &tokens[i];
+        if depth == 0 && is_item_start(&tokens, i) {
+            if t.is("effect") {
+                if let Some(n) = tokens.get(i + 1).filter(|n| n.is_ident()) {
+                    effects.push(n.text.clone());
+                }
+            }
+            if t.is("cell") && tokens.get(i + 1).is_some_and(Token::is_ident) {
+                let cell = tokens[i + 1].text.clone();
+                if let Some(close) = next_at_depth(&tokens, i + 2, &["{"]).and_then(|o| close_of(&tokens, o)) {
+                    for k in i + 2..close {
+                        if tokens[k].is("transition") && tokens.get(k + 1).is_some_and(Token::is_ident) && tokens.get(k + 2).is_some_and(|o| o.is("(")) {
+                            let after = close_of(&tokens, k + 2).map_or(k, |c| c + 1);
+                            if tokens.get(after).is_some_and(|c| c.is("counts")) {
+                                if let Some(e) = tokens.get(after + 1).filter(|e| e.is_ident()) {
+                                    counted.push((e.text.clone(), cell.clone(), tokens[k + 1].text.clone(), tokens[k].line));
+                                }
+                            }
+                        }
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        depth += deeper(t);
+        i += 1;
+    }
+    for (k, (e, c, tn, line)) in counted.iter().enumerate() {
+        if !effects.contains(e) {
+            return Err(Error::at(*line, format!("transition `{c}.{tn}` counts `{e}`, and there is no `effect {e}(..)`")));
+        }
+        if let Some((_, c2, t2, _)) = counted[..k].iter().find(|x| x.0 == *e) {
+            return Err(Error::at(*line, format!("transition `{c}.{tn}` counts `{e}`, and so does `{c2}.{t2}`: one transition counts an effect")));
+        }
+    }
+    let mut out: Tokens = Vec::new();
+    let mut place = Place::Other;
+    depth = 0;
+    for (i, t) in tokens.iter().enumerate() {
+        if depth == 0 && is_item_start(&tokens, i) {
+            if let Some(p) = place_of(&t.text) {
+                place = p;
+            }
+        }
+        let call = place == Place::Code && t.is_ident() && tokens.get(i + 1).is_some_and(|o| o.is("(")) && (i == 0 || !tokens[i - 1].is("."));
+        if let Some((e, c, tn, _)) = counted.iter().find(|x| call && x.0 == t.text) {
+            let line = t.line;
+            let shape = || Error::at(line, format!("effect `{e}` is counted by `{c}.{tn}`: call it as a statement, `{e}(..);` or `let x: T = {e}(..);`"));
+            let close = close_of(&tokens, i + 1).ok_or_else(shape)?;
+            if !tokens.get(close + 1).is_some_and(|s| s.is(";")) {
+                return Err(shape());
+            }
+            let at = if is_stmt_start(&tokens, i) { Some(out.len()) } else { let_start(&out) };
+            let Some(at) = at else { return Err(shape()) };
+            out.splice(at..at, toks(&format!("{c}.{tn}();"), line));
+        }
+        depth += deeper(t);
+        out.push(t.clone());
+    }
+    Ok(out)
 }
 
 fn body_names(stmts: &[Stmt], out: &mut Vec<String>) {
@@ -1376,6 +1545,15 @@ impl Writer<'_> {
         }
         Ok(out)
     }
+}
+
+/// When the tokens written end with `let [mut] NAME [: T] =` at a statement's start: where that `let` begins.
+fn let_start(out: &[Token]) -> Option<usize> {
+    if !out.last().is_some_and(|e| e.is("=")) {
+        return None;
+    }
+    let from = out.len().saturating_sub(8);
+    (from..out.len()).rev().take_while(|&k| !matches!(out[k].text.as_str(), ";" | "{" | "}")).find(|&k| out[k].is("let") && is_stmt_start(out, k))
 }
 
 /// When the tokens written end with `let [mut] NAME [: bool] =` at a statement's start: the name,

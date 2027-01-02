@@ -461,12 +461,15 @@ agents now do by hand.
   and bounded unsigned integers. A step function over a word array (`fn step(input: [u64; IW]) -> [u64;
   OW]`), a struct, or a signed integer is left out. Done when an array or struct parameter whose
   fields a `#[requires]` bounds gets a covering set, and an array result is compared word by word.
-- **A runtime monitor for each budget claim of a host model.** The plan runtime counts each plan cost
-  claim's `work[R]` (`danger_plan_count`, `danger_plan_over`, docs/plans.md#the-cost-claims-at-run-time).
-  A budget written as a claim of a shared-state model (`syncs <= views` over `aux` counters, "at most
-  one sync per partition per installed view") has no counterpart in what `danger host` emits, and
-  `depth` is not watched either. Done when each such claim's counters are emitted beside the host's
-  effects, exposed to the host, and a debug build aborts on the first count over its bound.
+- **Budgets per element and over the rest of the state.** `budget B: V <= BOUND;` of a cell
+  (docs/host-emit.md#6-budgets-the-cost-claims-at-run-time) bounds one scalar cell's counter, and the C++
+  checks it in the cell's transitions. "At most one sync per partition per installed view" over `NP`
+  partitions needs an array of cells (`cell syncs[NP] { .. }`, `budget B[p]: syncs <= views`) with a
+  transition taken at an index, and a counted effect whose argument chooses it. A budget over `shared`/`aux`
+  counters, or reading two cells, cannot be written (move the counters into one cell), and `depth` (a
+  queue's or a plan's) is not watched. `danger trace check` does not replay the counts either: a trace that
+  takes a transition past a budget is found only by the C++ hook. Done when an indexed budget is emitted and
+  checked per element, and `trace check` refuses the first event that passes a budget.
 - **Build the pinned Danger for `danger downstream`.** `danger downstream DIR --gates CMD --pinned BIN`
   (docs/cli.md#downstream) compares a downstream's verdicts under its pinned binary and this one, but the
   pinned binary must already be built. Done when `--pin REV` builds that revision once into a cache, and

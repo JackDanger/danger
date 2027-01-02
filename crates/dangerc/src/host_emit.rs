@@ -59,6 +59,18 @@ fn stmts(body: &[Stmt], name: &dyn Fn(&str) -> String, cell: &Cell, indent: &str
     }
 }
 
+fn assigned_vars(body: &[Stmt], out: &mut Vec<String>) {
+    for s in body {
+        match s {
+            Stmt::Assign(v, _) => out.push(v.clone()),
+            Stmt::If(_, a, b) => {
+                assigned_vars(a, out);
+                assigned_vars(b, out);
+            }
+        }
+    }
+}
+
 fn init_of(v: &Var) -> String {
     let e = v.init.cpp(&param_of, &|_, _| String::new());
     match v.ty {
@@ -93,6 +105,9 @@ pub fn header(file: &str, program: &crate::ast::Program, locks_include: Option<&
             for a in &w.args {
                 cpp_name(&a.name)?;
             }
+        }
+        for b in &c.budgets {
+            cpp_name(&b.name)?;
         }
     }
     for a in &e.anchors {
@@ -170,6 +185,14 @@ pub fn header(file: &str, program: &crate::ast::Program, locks_include: Option<&
     writeln!(out, "enum class Transition : std::uint32_t {{ {} }};", enumerate(&transitions.iter().map(|t| t.0.clone()).collect::<Vec<_>>())).unwrap();
     out.push_str("/// The names a trace writes: `CELL.TRANSITION`.\n");
     table(&mut out, "const char * transition_names", transitions.iter().map(|t| q(&t.1)).collect());
+    let budgets: Vec<(&Cell, &crate::parser::cells::Budget)> = e.cells.iter().flat_map(|c| c.budgets.iter().map(move |b| (c, b))).collect();
+    if !budgets.is_empty() {
+        writeln!(out, "/// The budgets of the cells: `budget B: COUNTER <= BOUND;`, each an invariant of the model.\nenum class Budget : std::uint32_t {{ {} }};", enumerate(&budgets.iter().map(|(_, b)| b.name.clone()).collect::<Vec<_>>())).unwrap();
+        table(&mut out, "const char * budget_names", budgets.iter().map(|(_, b)| q(&b.name)).collect());
+        out.push_str("/// Each budget's claim, over its cell's vars.\n");
+        table(&mut out, "const char * budget_claims", budgets.iter().map(|(_, b)| q(&format!("{} {} {}", b.counter, b.op(), b.bound.danger(&|n: &str| n.to_string(), &|_, _| String::new())))).collect());
+        table(&mut out, "Cell budget_cell", budgets.iter().map(|(c, _)| format!("Cell::{}", c.name)).collect());
+    }
     let anchors: Vec<String> = e.anchors.iter().map(|a| a.name.clone()).collect();
     let works: Vec<String> = e.works.iter().map(|w| w.name.clone()).collect();
     // Always declared, empty for a model with no anchors, so a Host's `outlived(Anchor, const char *)` compiles.
@@ -258,6 +281,9 @@ pub fn header(file: &str, program: &crate::ast::Program, locks_include: Option<&
     if !effects.is_empty() {
         out.push_str("    static void begin(Effect, const std::uint64_t *, std::size_t) noexcept\n    {\n    }\n    static void end(Effect) noexcept\n    {\n    }\n");
     }
+    if !budgets.is_empty() {
+        out.push_str("    static void over_budget(Budget, std::uint64_t, std::uint64_t) noexcept\n    {\n    }\n");
+    }
     out.push_str("};\n");
     if !anchors.is_empty() {
         out.push_str(ANCHORS);
@@ -265,18 +291,28 @@ pub fn header(file: &str, program: &crate::ast::Program, locks_include: Option<&
     if waits {
         out.push_str(WAITS);
     }
-    if !effects.is_empty() {
-        out.push_str(EFFECTS);
-        for (ef, args) in &effects {
-            effect(&mut out, ef, args, locks_include.is_some());
+    if !budgets.is_empty() {
+        out.push_str(BUDGETS);
+        for (c, b) in &budgets {
+            budget(&mut out, c, b);
         }
+        out.push_str("}\n");
     }
     out.push_str("\nnamespace cell\n{\n");
     // The atomic cells first: a guarded cell's wait may read one.
     for c in e.cells.iter().filter(|c| c.guarded.is_none()).chain(e.cells.iter().filter(|c| c.guarded.is_some())) {
         cell(&mut out, c, e, program, locks_include.is_some());
     }
-    out.push_str("}\n}\n\n");
+    out.push_str("}\n");
+    // After the cells: a counted effect takes its cell.
+    if !effects.is_empty() {
+        out.push_str(EFFECTS);
+        for (ef, args) in &effects {
+            let counted = e.cells.iter().find_map(|c| c.transitions.iter().find(|t| t.counts.as_deref() == Some(ef.name.as_str())).map(|t| (c.name.as_str(), t.name.as_str())));
+            effect(&mut out, ef, args, locks_include.is_some(), counted);
+        }
+    }
+    out.push_str("}\n\n");
     for c in &e.cells {
         let member = c.host.as_ref().map_or(c.name.clone(), |h| if h.1.is_empty() { c.name.clone() } else { h.1.clone() });
         match &c.guarded {
@@ -325,7 +361,12 @@ const HEAD_COMMENT: &str = "//
 //
 // danger::host::effect::E<Host>(perform, args..) performs the effect E: Host::begin(Effect::E, args, count), then
 // perform(const Performing<Effect::E> &, args..), the host's implementation, whose token only this call makes,
-// then Host::end(Effect::E) as it returns or throws.
+// then Host::end(Effect::E) as it returns or throws. An effect a transition `counts` takes the cell first:
+// effect::E<Host>(cell, perform, args..) takes that transition, then records the begin.
+//
+// danger::host::budget::B is a `budget B: COUNTER <= BOUND;` of a cell: count(cell), bound(cell), within(snapshot).
+// Each transition that changes what it reads checks it, and over its bound calls Host::over_budget(B, count,
+// bound), then aborts unless NDEBUG is defined (or as Host::abort_over_budget, when the Host declares it).
 //
 // A Host is a class with the static functions its model needs:
 //
@@ -335,6 +376,7 @@ const HEAD_COMMENT: &str = "//
 //   static void outlived(Anchor anchor, const char * user) noexcept;   from a destructor: log and return
 //   static void begin(Effect effect, const std::uint64_t * args, std::size_t count) noexcept;   an effect begins
 //   static void end(Effect effect) noexcept;                   it returned or threw
+//   static void over_budget(Budget budget, std::uint64_t count, std::uint64_t bound) noexcept;   a count over its bound
 //
 // and, if it traces them, any of
 //
@@ -383,6 +425,32 @@ public:
     ~Ending() { Host::end(E); }
 };
 }
+"#;
+
+const BUDGETS: &str = r#"
+namespace detail
+{
+/// A budget over its bound: the Host hears it, and a debug build (or a Host that says so) aborts.
+template <class Host>
+void over_budget(Budget budget, std::uint64_t count, std::uint64_t bound) noexcept
+{
+    Host::over_budget(budget, count, bound);
+    if constexpr (requires { Host::abort_over_budget; })
+    {
+        if (Host::abort_over_budget)
+            std::abort();
+    }
+    else
+    {
+#if !defined(NDEBUG)
+        std::abort();
+#endif
+    }
+}
+}
+
+namespace budget
+{
 "#;
 
 const WAITS: &str = r#"
@@ -892,11 +960,23 @@ fn cell(out: &mut String, c: &Cell, e: &Emitted, program: &crate::ast::Program, 
             Some(all) => format!("{indent}danger_waker.wake_{}();\n{indent}::danger::host::detail::notified<Host>(Cell::{name}, this);\n", if all { "all" } else { "one" }),
             None => String::new(),
         };
+        // The budgets this transition can change, checked on the state it stores.
+        let mut changed = Vec::new();
+        assigned_vars(&t.body, &mut changed);
+        let checks = |indent: &str| {
+            let mut s = String::new();
+            for b in c.budgets.iter().filter(|b| b.reads().iter().any(|r| changed.contains(r))) {
+                let n = &b.name;
+                writeln!(s, "{indent}if (!budget::{n}::within(danger_next))\n{indent}    ::danger::host::detail::over_budget<Host>(Budget::{n}, budget::{n}::count_of(danger_next), budget::{n}::bound_of(danger_next));").unwrap();
+            }
+            s
+        };
         if packed {
-            writeln!(out, "{indent}if (danger_word.compare_exchange_weak(danger_seen, danger_encode(danger_next), std::memory_order_seq_cst, std::memory_order_seq_cst))\n{indent}{{\n{}{indent}    return true;\n{indent}}}\n        }}\n    }}", notify(&format!("{indent}    "))).unwrap();
+            writeln!(out, "{indent}if (danger_word.compare_exchange_weak(danger_seen, danger_encode(danger_next), std::memory_order_seq_cst, std::memory_order_seq_cst))\n{indent}{{\n{}{}{indent}    return true;\n{indent}}}\n        }}\n    }}", notify(&format!("{indent}    ")), checks(&format!("{indent}    "))).unwrap();
         } else {
             writeln!(out, "{indent}danger_state = danger_next;").unwrap();
             out.push_str(&notify(indent));
+            out.push_str(&checks(indent));
             writeln!(out, "{indent}return true;\n    }}").unwrap();
         }
     }
@@ -1018,8 +1098,13 @@ fn cell(out: &mut String, c: &Cell, e: &Emitted, program: &crate::ast::Program, 
 /// `effect E(a: T, ..) by S.act ..;`: Perform<Effect::E, Host>::call(perform, a, ..) records E's begin with its
 /// arguments, then calls `perform(const Performing<Effect::E> &, a, ..)`, the host's implementation, and records E's end when
 /// it returns or throws. A blocking effect first asks the locks header whether a held lock may be held across it.
-fn effect(out: &mut String, ef: &crate::ast::Effect, args: &[(String, Ty)], locks: bool) {
+fn effect(out: &mut String, ef: &crate::ast::Effect, args: &[(String, Ty)], locks: bool, counted: Option<(&str, &str)>) {
     let name = &ef.name;
+    // A counted effect's call takes the counting cell first, and takes its transition before the begin.
+    let (counter, counter_arg, count) = match counted {
+        Some((c, t)) => (format!("cell::{c}<Host> & danger_counter, "), "danger_counter, ".to_string(), format!("        danger_counter.{t}();\n")),
+        None => (String::new(), String::new(), String::new()),
+    };
     let params: Vec<String> = args.iter().map(|(n, t)| format!("{} {n}", t.cpp())).collect();
     let pass: Vec<String> = args.iter().map(|(n, _)| n.clone()).collect();
     let extra = if params.is_empty() { String::new() } else { format!(", {}", params.join(", ")) };
@@ -1033,7 +1118,11 @@ fn effect(out: &mut String, ef: &crate::ast::Effect, args: &[(String, Ty)], lock
         if ef.blocking { " blocking" } else { "" }
     );
     writeln!(out, "\n/// `{declared}`").unwrap();
-    writeln!(out, "template <class Host>\nstruct Perform<Effect::{name}, Host>\n{{\n    template <class F>\n    static decltype(auto) call(F && danger_perform{extra})\n    {{").unwrap();
+    if let Some((c, t)) = counted {
+        writeln!(out, "/// Counted by `{c}.{t}`: the call takes that transition first.").unwrap();
+    }
+    writeln!(out, "template <class Host>\nstruct Perform<Effect::{name}, Host>\n{{\n    template <class F>\n    static decltype(auto) call({counter}F && danger_perform{extra})\n    {{").unwrap();
+    out.push_str(&count);
     if ef.blocking && locks {
         writeln!(
             out,
@@ -1050,9 +1139,52 @@ fn effect(out: &mut String, ef: &crate::ast::Effect, args: &[(String, Ty)], lock
     writeln!(out, "        detail::Ending<Effect::{name}, Host> danger_end;\n        const Performing<Effect::{name}> danger_token;\n        return std::forward<F>(danger_perform)(danger_token{passed});\n    }}\n}};").unwrap();
     writeln!(
         out,
-        "\nnamespace effect\n{{\ntemplate <class Host, class F>\ndecltype(auto) {name}(F && danger_perform{extra})\n{{\n    return Perform<Effect::{name}, Host>::call(std::forward<F>(danger_perform){passed});\n}}\n}}"
+        "\nnamespace effect\n{{\ntemplate <class Host, class F>\ndecltype(auto) {name}({counter}F && danger_perform{extra})\n{{\n    return Perform<Effect::{name}, Host>::call({counter_arg}std::forward<F>(danger_perform){passed});\n}}\n}}"
     )
     .unwrap();
+}
+
+/// `budget B: V <= BOUND;` of cell `c`: danger::host::budget::B, which reads a snapshot of the cell or the cell.
+fn budget(out: &mut String, c: &Cell, b: &crate::parser::cells::Budget) {
+    let arg = |n: &str| if c.var(n).is_some() { format!("s.{n}") } else { param_of(n) };
+    let bound = b.bound.cpp(&arg, &|_, _| String::new());
+    let (name, cell, op) = (&b.name, &c.name, b.op());
+    writeln!(out, "/// `budget {name}: {} {op} {};` of cell `{cell}`.\nstruct {name}\n{{", b.counter, b.bound.danger(&|n: &str| n.to_string(), &|_, _| String::new())).unwrap();
+    writeln!(out, "    static constexpr Budget id = Budget::{name};\n    static constexpr Cell cell = Cell::{cell};\n    /// `<` rather than `<=`.\n    static constexpr bool strict = {};\n", b.strict).unwrap();
+    writeln!(out, "    template <class Snapshot>\n    static constexpr std::uint64_t count_of(const Snapshot & s) noexcept\n    {{\n        return static_cast<std::uint64_t>(s.{});\n    }}", b.counter).unwrap();
+    writeln!(out, "    template <class Snapshot>\n    static constexpr std::uint64_t bound_of(const Snapshot & s) noexcept\n    {{\n        static_cast<void>(s);\n        return static_cast<std::uint64_t>({bound});\n    }}").unwrap();
+    writeln!(out, "    template <class Snapshot>\n    static constexpr bool within(const Snapshot & s) noexcept\n    {{\n        return count_of(s) {op} bound_of(s);\n    }}").unwrap();
+    if c.guarded.is_some() {
+        out.push_str("    template <class C, class Mutex>
+    static std::uint64_t count(const C & c, Mutex & held) DANGER_HOST_REQUIRES(held)
+    {
+        return count_of(c.snapshot(held));
+    }
+");
+        out.push_str("    template <class C, class Mutex>
+    static std::uint64_t bound(const C & c, Mutex & held) DANGER_HOST_REQUIRES(held)
+    {
+        return bound_of(c.snapshot(held));
+    }
+");
+    } else {
+        out.push_str("    template <class C>
+    static std::uint64_t count(const C & c)
+    {
+        static_assert(C::id == cell);
+        return count_of(c.snapshot());
+    }
+");
+        out.push_str("    template <class C>
+    static std::uint64_t bound(const C & c)
+    {
+        static_assert(C::id == cell);
+        return bound_of(c.snapshot());
+    }
+");
+    }
+    out.push_str("};
+");
 }
 
 fn uses(t: &crate::parser::cells::Transition, a: &str) -> bool {

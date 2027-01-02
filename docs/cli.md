@@ -965,7 +965,11 @@ deadline, for `wait_W_until(.., deadline, ..)`). An atomic cell has waits too, w
 `Host::unguarded(Cell)`; the optional hooks `Host::waiting`, `woke`, `notified` and `stopped` trace
 each sleep, end, notify and stop. Each `effect E(..)` is `danger::host::effect::E<Host>(perform, args..)`: it records
 `Host::begin(Effect::E, args, count)` and `Host::end(Effect::E)` around `perform(const
-Performing<Effect::E> &, args..)`, the host's implementation, whose token only it makes. See
+Performing<Effect::E> &, args..)`, the host's implementation, whose token only it makes. A cell's
+`budget B: V <= BOUND;` is `danger::host::budget::B` (`count(cell)`, `bound(cell)`, `within(snapshot)`):
+each transition that changes what it reads checks it, and over its bound calls `Host::over_budget(Budget::B,
+count, bound)` and, unless `NDEBUG`, aborts; an effect a transition `counts` is `effect::E<Host>(cell, perform,
+args..)`, which takes the transition first. See
 [host-emit.md](host-emit.md); `tests/host_emit.rs` compiles one with Clang under ClickHouse's warnings.
 
 `danger trace check FILE.dg TRACE.jsonl [--json]` checks a host's trace against what the model

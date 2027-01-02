@@ -164,6 +164,8 @@ fn written(tokens: Vec<Token>) -> Result<Program> {
 fn written_with(tokens: Vec<Token>, allow_contract_mangled: bool) -> Result<Program> {
     reject_reserved_and_v2(&tokens, allow_contract_mangled)?;
     let (tokens, requirements) = crate::requirements::expand(tokens)?;
+    // Before the effects are lowered: each call of an effect that a cell's transition counts takes it first.
+    let tokens = cells::count_effects(tokens)?;
     // After the test for reserved names, which the items that effects need take.
     let (tokens, effects) = effects::expand(tokens)?;
     let (tokens, restarts) = restarts::expand(tokens)?;

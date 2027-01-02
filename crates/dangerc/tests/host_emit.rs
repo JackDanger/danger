@@ -727,3 +727,206 @@ int main(int argc, char ** argv)
     return refused == 2 ? 0 : 1;
 }
 "#;
+
+#[test]
+fn a_budget_is_the_models_invariant_and_the_header_counts_it_and_aborts_a_debug_build_over_its_bound() {
+    let file = fixture("budget.dg");
+    let (code, out, err) = run(&["test", file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    let text = out + &err;
+    assert!(text.contains(" matched, 0 failed") && text.contains("violates sync_coalesced"), "{text}");
+    // What a budget and a counted effect allow.
+    let base = "spec K { var n: u64 = 0; action sync(p: u64 in 0..4u64) { n = n + 1; } }\neffect keeper_sync(p: u64) by K.sync;\nshared m: Mutex<bool> level 5 = false;\n";
+    let cell = "cell b { var syncs: u32 = 0; var views: u32 = 0; transition synced() counts keeper_sync { syncs = syncs + 1; } budget c: syncs <= views; }\n";
+    for (body, said) in [
+        (format!("{cell}proc p {{ if keeper_sync(1) {{ }} }}"), "effect `keeper_sync` is counted by `b.synced`: call it as a statement"),
+        (format!("{cell}proc p {{ let x: u64 = 1 + keeper_sync(1); }}"), "call it as a statement"),
+        ("cell b { var s: u32 = 0; transition t() counts nope { s = s + 1; } }\nproc p { }".into(), "counts `nope`, and there is no `effect nope(..)`"),
+        ("cell b guarded by m { var s: u32 = 0; transition t() counts keeper_sync { s = s + 1; } }\nproc p { }".into(), "its cell is guarded by a mutex"),
+        ("cell b { var s: u32 = 0; transition t(x: u32) counts keeper_sync { s = x; } }\nproc p { }".into(), "counts an effect, and takes no arguments"),
+        ("cell b { var on: bool = false; budget c: on <= 1; }\nproc p { }".into(), "is not an integer var of the cell"),
+        ("cell b { var s: u32 = 0; var w: u64 = 0; budget c: s <= w; }\nproc p { }".into(), "a cell does not convert between widths"),
+        ("cell b { var s: u32 = 0; budget c: s; }\nproc p { }".into(), "a budget is `budget c: COUNTER <= BOUND;`"),
+    ] {
+        let f = scratch("budget_refused.dg", &format!("{base}{body}\n"));
+        let (code, out, err) = run(&["check", f.to_str().unwrap()]);
+        assert_ne!(code, 0, "{body}: {out}{err}");
+        assert!(err.contains(said) || out.contains(said), "{body}: {said} in {out}{err}");
+    }
+    let (code, header, err) = run(&["host", file.to_str().unwrap(), "--header", "-"]);
+    assert_eq!(code, 0, "{err}");
+    for said in [
+        "enum class Budget : std::uint32_t { sync_coalesced = 0 };",
+        "inline constexpr const char * budget_claims[] = { \"syncs <= views\" };",
+        "inline constexpr Cell budget_cell[] = { Cell::sync_budget };",
+        "static void over_budget(Budget, std::uint64_t, std::uint64_t) noexcept",
+        "static decltype(auto) call(cell::sync_budget<Host> & danger_counter, F && danger_perform, std::uint64_t p)\n    {\n        danger_counter.synced();\n",
+        "decltype(auto) keeper_sync(cell::sync_budget<Host> & danger_counter, F && danger_perform, std::uint64_t p)",
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    let Some(clang) = clang() else { return };
+    let h = scratch("BudgetCells.h", &header);
+    let cpp = scratch("budget.cpp", &BUDGET_CPP.replace("CELLS_H", &h.display().to_string()));
+    let compile = |defines: &[&str], exe: Option<&Path>| {
+        let mut c = std::process::Command::new(clang);
+        c.args(FLAGS).arg("-pthread").arg(&cpp).args(defines);
+        match exe {
+            Some(exe) => c.arg("-O2").arg("-o").arg(exe),
+            None => c.arg("-fsyntax-only"),
+        };
+        let o = c.output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let debug = cpp.with_extension("debug.out");
+    let (ok, text) = compile(&[], Some(&debug));
+    assert!(ok, "{text}");
+    // Counting through the emitted effect; a Host that says not to abort hears every count over the bound.
+    let o = std::process::Command::new(&debug).arg("hear").output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{out}");
+    for said in ["synced 1 of 1 within 1", "over sync_coalesced (syncs <= views) 2 > 1", "synced 2 of 1 within 0", "performed 2"] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+    // A debug build aborts at the first count over its bound, naming it first; the effect is not performed.
+    let o = std::process::Command::new(&debug).arg("abort").output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("over sync_coalesced (syncs <= views) 2 > 1") && !out.contains("performed 2") && !out.contains("not reached"), "{out}");
+    // With NDEBUG it goes on.
+    let release = cpp.with_extension("release.out");
+    let (ok, text) = compile(&["-DNDEBUG"], Some(&release));
+    assert!(ok, "{text}");
+    let o = std::process::Command::new(&release).arg("abort").output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success() && out.contains("not reached"), "{out}");
+    // At compile time: the counted effect is not performed without its cell, nor with another one.
+    let (ok, text) = compile(&["-DBAD_UNCOUNTED"], None);
+    assert!(!ok && text.contains("no matching function for call to 'keeper_sync'"), "{text}");
+    let (ok, text) = compile(&["-DBAD_FORGE"], None);
+    assert!(!ok && text.contains("calling a private constructor of class 'danger::host::Performing<danger::host::Effect::keeper_sync>'"), "{text}");
+    // A guarded cell's budget is read under its mutex, and checked by its transitions there.
+    let guarded = scratch("budget_guarded.dg", "#[host(class = \"S\", name = \"state_mutex\")]\nshared state_mutex: Mutex<bool> level 5 = false;\n#[host(class = \"S\", name = \"lanes\")]\ncell lanes guarded by state_mutex { var held: u8 = 0; transition take() { held = held + 1; } budget few: held < 3; }\nproc p { lock g = state_mutex { lanes.take(); lanes.take(); } }\nexpect [] => pass;\n");
+    let (code, out, err) = run(&["test", guarded.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, locks, err) = run(&["locks", guarded.to_str().unwrap(), "--header", "-", "--guards"]);
+    assert_eq!(code, 0, "{err}");
+    let locks_h = scratch("BudgetLocks.h", &locks);
+    let (code, header, err) = run(&["host", guarded.to_str().unwrap(), "--header", "-", "--locks-include", locks_h.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    let h = scratch("BudgetGuarded.h", &header);
+    let cpp = scratch("budget_guarded.cpp", &GUARDED_BUDGET_CPP.replace("CELLS_H", &h.display().to_string()));
+    let exe = cpp.with_extension("out");
+    let o = std::process::Command::new(clang).args(FLAGS).arg("-pthread").arg(&cpp).arg("-O2").arg("-o").arg(&exe).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = std::process::Command::new(&exe).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(!o.status.success() && out.contains("held 2 of 3\nover few 3 3"), "{out}");
+}
+
+const GUARDED_BUDGET_CPP: &str = r#"#include "CELLS_H"
+#include <cstdio>
+namespace dh = danger::host;
+struct H : danger::locks::Untraced
+{
+    static void refused(dh::Transition) noexcept {}
+    static void unguarded(dh::Cell) noexcept {}
+    static void outlived(dh::Anchor, const char *) noexcept {}
+    static void over_budget(dh::Budget b, std::uint64_t count, std::uint64_t bound) noexcept
+    {
+        std::printf("over %s %llu %llu\n", dh::budget_names[static_cast<unsigned>(b)], static_cast<unsigned long long>(count), static_cast<unsigned long long>(bound));
+        std::fflush(stdout);
+    }
+};
+using M = danger::locks::Mutex<danger::locks::Lock::state_mutex, H>;
+struct S
+{
+    DANGER_MUTEX_state_mutex(H);
+    DANGER_CELL_lanes(H, M);
+};
+int main()
+{
+    S s;
+    danger::locks::Guard g(s.state_mutex);
+    s.lanes.take(s.state_mutex);
+    s.lanes.take(s.state_mutex);
+    std::printf("held %llu of %llu\n", static_cast<unsigned long long>(dh::budget::few::count(s.lanes, s.state_mutex)), static_cast<unsigned long long>(dh::budget::few::bound(s.lanes, s.state_mutex)));
+    std::fflush(stdout);
+    s.lanes.take(s.state_mutex);
+    return 0;
+}
+"#;
+
+/// A host of `budget.dg`: every sync goes through the emitted effect, which counts it.
+const BUDGET_CPP: &str = r#"#include "CELLS_H"
+#include <cstdio>
+#include <cstring>
+namespace dh = danger::host;
+static void heard(dh::Budget b, std::uint64_t count, std::uint64_t bound) noexcept
+{
+    const auto k = static_cast<unsigned>(b);
+    std::printf("over %s (%s) %llu > %llu\n", dh::budget_names[k], dh::budget_claims[k], static_cast<unsigned long long>(count), static_cast<unsigned long long>(bound));
+    std::fflush(stdout);
+}
+/// Hears a budget over its bound, and goes on.
+struct Hearing : dh::Aborting
+{
+    static constexpr bool abort_over_budget = false;
+    static void over_budget(dh::Budget b, std::uint64_t count, std::uint64_t bound) noexcept { heard(b, count, bound); }
+};
+/// The default policy: abort unless NDEBUG.
+struct Debug : dh::Aborting
+{
+    static void over_budget(dh::Budget b, std::uint64_t count, std::uint64_t bound) noexcept { heard(b, count, bound); }
+};
+struct Keeper
+{
+    int performed = 0;
+    void sync(const dh::Performing<dh::Effect::keeper_sync> &, std::uint64_t) { ++performed; }
+};
+template <class Host>
+struct Storage
+{
+    DANGER_CELL_sync_budget(Host);
+    Keeper keeper;
+    void sync() { dh::effect::keeper_sync<Host>(sync_budget, [&](const auto & token, std::uint64_t p) { keeper.sync(token, p); }, 1); }
+    void report()
+    {
+        using B = dh::budget::sync_coalesced;
+        std::printf("synced %llu of %llu within %d\n", static_cast<unsigned long long>(B::count(sync_budget)), static_cast<unsigned long long>(B::bound(sync_budget)), B::within(sync_budget.snapshot()));
+    }
+};
+template <class Host>
+static void run()
+{
+    Storage<Host> s;
+    s.sync_budget.installed();
+    s.sync();
+    s.report();
+    s.sync();
+    s.report();
+    std::printf("performed %d\n", s.keeper.performed);
+}
+int main(int argc, char ** argv)
+{
+    if (argc > 1 && std::strcmp(argv[1], "abort") == 0)
+    {
+        Storage<Debug> s;
+        s.sync_budget.installed();
+        s.sync();
+        s.sync();
+        std::printf("not reached: performed %d\n", s.keeper.performed);
+        return 0;
+    }
+    run<Hearing>();
+#ifdef BAD_UNCOUNTED
+    Keeper k;
+    dh::effect::keeper_sync<Hearing>([&](const auto & token, std::uint64_t p) { k.sync(token, p); }, 1);
+#endif
+#ifdef BAD_FORGE
+    Keeper k2;
+    k2.sync(dh::Performing<dh::Effect::keeper_sync>{}, 1);
+#endif
+    return 0;
+}
+"#;
