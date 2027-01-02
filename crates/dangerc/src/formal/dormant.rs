@@ -78,6 +78,32 @@ fn settled(program: &mut Program) -> Result<()> {
     Ok(())
 }
 
+/// The params that a proof of `program` holds at the model's values (`Program::held`, or what
+/// [`settle`] would hold), with those values: an `if` that only they and literals decide has one branch
+/// that runs, in the explorer as in the prover, and `p.after(LABEL)` follows only that one.
+pub fn held_values(program: &Program) -> BTreeMap<String, i128> {
+    let held = if program.held.is_empty() && program.procs.iter().any(|p| p.dormant) {
+        let mut copy = program.clone();
+        match settled(&mut copy) {
+            Ok(()) => copy.held,
+            Err(_) => Vec::new(),
+        }
+    } else {
+        program.held.clone()
+    };
+    program.params.iter().filter(|p| held.contains(&p.name)).filter_map(|p| Some((p.name.clone(), literal(&p.value)?))).collect()
+}
+
+/// The value of `cond` if it reads only `values` and literals, and at least one of `values`.
+pub fn decide(cond: &Tokens, values: &BTreeMap<String, i128>) -> Option<bool> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut e = Eval { t: cond, at: 0, params: values, read: BTreeSet::new() };
+    let v = e.or()?;
+    (e.at == cond.len() && !e.read.is_empty()).then_some(v != 0)
+}
+
 fn word(text: &str, line: u32) -> Token {
     crate::sugar::toks(text, line).into_iter().next().expect("a word")
 }

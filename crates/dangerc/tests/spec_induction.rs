@@ -568,6 +568,22 @@ fn a_run_shown_by_cases_has_only_steps_that_it_takes() {
     assert!(text.contains("4. up with x == 4") && !text.contains("5. up"), "four steps lead from 1 to 5: {text}");
 }
 
+/// An `acquire` of more units than the model gives its semaphore is refused only where the scenario that
+/// the model selects runs it: under `if SCEN == 2`, model `one` never does (host_fixed.dg's `merge_task`
+/// under `model leases`, which 8ab295b8f refused), and model `two` does.
+#[test]
+fn a_proof_refuses_units_beyond_the_capacity_only_where_the_scenario_runs() {
+    let source = "param SCEN: u64 = 0;\nparam CAP: u64 = 1;\nmodel one { SCEN = 1; CAP = 0; }\nmodel two { SCEN = 2; CAP = 0; }\n\
+                  shared s: Semaphore level 4 = CAP;\nshared x: u64 = 0;\nshared m: Mutex<u64> level 2 = 0;\n\
+                  proc p dormant { if SCEN == 2 { acquire s { lock g = m { *g += 1; } } } store x = 1; }\n\
+                  proc main { if SCEN == 1 || SCEN == 2 { start p; } }\ninvariant small: x <= 1;\n";
+    let dir = Dir::new("units-of-another-scenario", source);
+    let text = dir.prove(&["--fresh", "--model", "one"], 0);
+    assert!(text.contains("invariant `small`: proved"), "{text}");
+    let text = dir.prove(&["--fresh", "--model", "two"], 4);
+    assert!(text.contains("`acquire s(1)` waits for more units than `s` has (0)"), "{text}");
+}
+
 #[test]
 fn saturating_and_wrapping_arithmetic_needs_no_guard() {
     let model = "shared x: u8 = 250;\nshared y: i8 = 120;\nproc p { let v: u8 = load x; store x = v.saturating_add(10); let w: i8 = load y; store y = w.saturating_add(10).saturating_sub(1); let z: u8 = load x; store x = z.wrapping_add(10); }\ninvariant capped: x == 250 || x == 255 || x == 9;\ninvariant icapped: y == 120 || y == 126;\n";

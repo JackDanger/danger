@@ -125,12 +125,13 @@ fn analyzed(program: &Program) -> Result<(Symbols, Vec<ProcInfo>)> {
         return Err(first);
     }
     crate::discipline::check_declarations(program)?;
+    let held = crate::formal::dormant::held_values(program);
     for (proc, info) in program.procs.iter().zip(&infos) {
         let mut initial = HashSet::new();
         if let Some((var, _, _)) = &proc.index {
             initial.insert(var.clone());
         }
-        let mut checker = Checker { program, symbols: &symbols, info, proc, locks: Vec::new(), loops: 0, scopes: vec![initial], indexes: BTreeMap::new(), facts: Vec::new() };
+        let mut checker = Checker { program, symbols: &symbols, info, proc, locks: Vec::new(), loops: 0, scopes: vec![initial], indexes: BTreeMap::new(), facts: Vec::new(), held: &held, dead: 0 };
         checker.stmts(&proc.body)?;
     }
     check_linearizable(program, &infos)?;
@@ -1180,6 +1181,11 @@ struct Checker<'a> {
     indexes: BTreeMap<String, Tokens>,
     /// The conditions of the `if`s around this point that no statement inside changes.
     facts: Vec<Tokens>,
+    /// The params that decide the scenario, at their values (src/formal/dormant.rs, `held_values`).
+    held: &'a BTreeMap<String, i128>,
+    /// How many of the branches around this point those params decide against: no run of the scenario
+    /// gets here, so an `acquire` here may ask for more units than the model gives.
+    dead: usize,
 }
 
 /// Identifiers bound inline inside a raw Rust/aux token slice (`let x`, `let (a, b)`, `for x in`, `|x|`, `|(a, _)|`).
@@ -1985,11 +1991,18 @@ impl Checker<'_> {
                 };
                 let known = crate::discipline::conjuncts(cond).into_iter().filter(|c| !crate::discipline::rebinds(then, c)).count();
                 self.facts.extend(crate::discipline::conjuncts(cond).into_iter().filter(|c| !crate::discipline::rebinds(then, c)));
+                let decided = crate::formal::dormant::decide(cond, self.held);
+                let dead = self.dead;
+                self.dead += usize::from(decided == Some(false));
                 let result = self.scoped(&cond_binders, |s| s.stmts(then));
+                self.dead = dead;
                 self.facts.truncate(self.facts.len() - known);
                 result?;
                 if let Some(o) = otherwise {
-                    self.scoped(&[], |s| s.stmts(o))?;
+                    self.dead += usize::from(decided == Some(true));
+                    let result = self.scoped(&[], |s| s.stmts(o));
+                    self.dead = dead;
+                    result?;
                 }
                 Ok(())
             }
@@ -2036,7 +2049,7 @@ impl Checker<'_> {
     fn acquire(&mut self, take: &Stmt, pool: &str, n: &str, held: &[Stmt], give: &Stmt) -> Result<()> {
         let capacity = self.program.discipline.semaphores.get(pool).and_then(|c| crate::discipline::count(self.program, c));
         let units = self.indexes.get(&crate::discipline::units_local(n)).and_then(|u| crate::discipline::count(self.program, u));
-        if let (Some(capacity), Some(units)) = (capacity, units) {
+        if let (Some(capacity), Some(units), 0) = (capacity, units, self.dead) {
             if units > capacity {
                 return Err(Error::at(take.line, format!("`acquire {pool}({units})` waits for more units than `{pool}` has ({capacity}): it would wait forever")));
             }
