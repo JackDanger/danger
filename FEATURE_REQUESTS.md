@@ -191,6 +191,12 @@ Where one does not hold yet, the gap is a request below.
 - **Cells in inline callbacks, and param overrides in C++.** A guarded transition in a `callback` fired
   inline under the mutex is refused (the check reads the callback's own text), and a param a cell reads is
   emitted at its declared value, not a `model { }` override. Done when both follow the model.
+- **A default bound on what a search may spill to disk.** With no `DANGER_STATE_DISK_MB`, two searches of
+  one downstream host model spilled 44 GB between them in 5 to 7 hours. The files were deleted but still
+  open, so `du` didn't show them, and the machine's free disk fell from 66 GB to 25 GB. The only check is
+  4 GiB free before each batch, and that is shared by every search on the machine. Done when the default
+  cap is a share of the free disk taken when the search starts (for example an eighth), reaching it gives
+  `INCOMPLETE` and says to use `--shards` or a larger cap, and `still running` lines report the bytes spilled.
 - **Run the Windows job object.** On Windows `danger` enters a job object that ends its children with it
   (`danger_rt::lifeline`). It compiles for `x86_64-pc-windows-gnu` and has never run. Done when a test
   on Windows kills a `danger` and sees its checker end within a second.
@@ -352,6 +358,17 @@ Where one does not hold yet, the gap is a request below.
   I guess a work limit is spent silently. `accept deadlock: "..."` is refused in a `spec` ("expected `var`, `action`, ..."), and a lemma that `round` is
   always enabled does not help. Not minimized: arrays of 64 and 120 chained step calls in one action prove `deadlock`. Files: `tmp/astra-concurrency/bm-work/upstream-repro/` of the SMT repo. Done when `deadlock` proves, or names the limit, and a spec may `accept deadlock`.
 
+- **Prove a component once and use its claims in a larger model.** A contracted function's summary now stands
+  in for its body (`22a9ba5dd`). Procs, cells and locks have nothing like it. A downstream host model of
+  about 30 processes passed 113 million states before its first violation. So its authors took its four
+  `expect`s out and proved the same claims in a separate small model of the partition gate, linked only by
+  a file that lists what was left unreplayed. Done when a component (a proc set with its shared state) can
+  be proved once with `assume`/`guarantee` at its boundary, a larger model uses that guarantee in place of
+  the component's steps, and `prove` refuses a use whose assumptions the larger model doesn't meet.
+- **Pool jobs count in a lane's accounting.** `loss_releases` proves in a model whose work runs on named
+  procs, and not once the same work is submitted as jobs to a thread pool: the prover loses which job holds
+  which lane. Done when a job's acquires are tied to the job, as a proc's are, and the claim proves with jobs.
+
 ### Records and lints
 
 - **Ask the guards of the MIR explorer.** `danger check` reports an invariant `!G || C`, a
@@ -364,5 +381,56 @@ Where one does not hold yet, the gap is a request below.
   when the MIR explorer answers for goals as it does for claims.
 - **Resumable and distributed checking.** Local resumable checkpointing (`--checkpoint` / `--resume`) now saves state, discovery log, packed rows, and liveness graphs across stops (`--max-states`, slow storage, and disk limits), and hash-partitioned sharded safety checking (`--shards N` or `--shard K/M --shard-dir DIR`) distributes BFS across processes or machines over a shared directory with cross-shard counterexample reconstruction. Remaining work: S3 spill/checkpoint targets and sharded liveness checking.
 - **Shape-parametric proofs.** Done when a loop claim is proved for every N (by symmetry or by
-  induction over the shape), so that the production shape is no separate splice.
+  induction over the shape), so that the production shape is no separate splice. A downstream
+  engine models its merge pool as a fixed 2 threads: a `usize` param for the pool's size broke
+  every host prove, and 3 threads made one model 7 times larger, enough that a planted bug got
+  past the search. Done also when a pool, a worker set or a partition set is a param of any size,
+  processes of one proc are interchangeable (symmetry reduction in `check`), and `prove` covers them all.
+### Specs of a whole system
+
+Requests from a downstream storage engine whose concurrency, retention and cost rules are written in
+Danger, and whose C++ only performs effects (Keeper and S3 requests, file IO). Each is something its
+agents now do by hand.
+
+- **Contracts on an entry point.** A claim can say what holds while a run goes on, or that something
+  happens in the end, but nothing states what holds when an operation returns to its caller. A change
+  stopped every statement's own sync from collecting garbage. After DETACH PARTITION returned, the
+  detached parts stayed invisible until a later background pass. Every proof still passed and only an
+  integration test caught it. Done when a proc's step, or a plan's statement, can declare
+  `ensures P on return` (under stated `unless` conditions). `check` and `prove` judge it at each return,
+  `audit` mutates it, and a missing one can be listed (next entry).
+- **Claims linked to requirements.** The engine's requirements live in a Markdown file of IDs
+  (`R-C3`, `P3`). Which claim covers which requirement is a comment, if it is written down at all. Done
+  when a claim can carry `covers "R-C3"`, and `danger coverage --requirements FILE` lists each requirement
+  with its claims, their verdicts (proved, checked at the model's sizes, or accepted) and their planted
+  variants. It exits nonzero when a requirement has no claim, or none with a caught variant.
+- **Every concurrency primitive a host needs, emitted.** `gated by CV` (`fecba9cd8`) gives a mutex
+  whose release wakes its waiters. It replaced the engine's 50 ms poll around a hand-written
+  `HostLockTrace::Mutex`, a poll that took 30% of a small insert's time. The emitted header still lacks
+  a deadline wait, a cancellation source that wakes a waiter (a query killed while it waits), a
+  shutdown that wakes every waiter, and a wait on a predicate over cells. So the C++ still writes
+  those by hand, outside the model. Done when `danger host --header` emits each of them, with the same
+  trace hooks and `Held` guards as a `Mutex`, and a model that uses them proves `lost_wakeup` and
+  deadlock freedom.
+- **An effect and its trace event are emitted together.** The engine declares each effect (an S3 DELETE,
+  a Keeper multi) in the model, and its trace event again by hand in C++. A conformance check then
+  reports an S3 delete that no plan names (`delete_unplanned`). Nobody can tell whether that is a real
+  bug or an effect the C++ never declared. Done when `danger host --header` emits each declared effect
+  as a C++ function that records its own event. An effect then can't be called without its event, and
+  `danger trace check` refuses a trace event that the model doesn't declare.
+- **Exhaustive tests of a decision from its table.** A plan's decision over a finite domain
+  (`gc_attempt(listed, garbage, stale, due, own_sync, background)`) is emitted as a runtime function,
+  and its C++ test of every input was written by hand. Done when `danger plan --emit-tests` writes a
+  test, in the host's language, of every input the domain has (or of a covering set, when the domain is
+  large), each checked against the model's value.
+- **A runtime monitor for each cost claim.** A claim such as "at most one sync per partition per installed view"
+  is proved in the model. In a benchmark it is checked only by reading a CPU profile. Done when the runtime
+  that `--emit-runtime` writes counts what each cost claim bounds, exposes the counts to the host, and a
+  debug build aborts on the first count over its bound, naming the claim.
+- **Try a downstream's proofs on an unpushed Danger.** Each new feature that the engine needs goes
+  through push, repin, rebuild of the pinned binary and the full proof replay, before anyone learns
+  whether it works for the engine. Done when `danger downstream DIR --gates CMD` builds the local
+  tree once, runs the downstream's gate command with it, and reports the verdicts that changed
+  compared with the pinned Danger.
+
 ### Proof lockfile, bisect & adversarial contract audit
