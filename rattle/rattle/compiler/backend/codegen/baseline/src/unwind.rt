@@ -12,16 +12,19 @@ use mir::{Body, Function, FunctionRef, List, Local, Operand, Statement, Walk};
 use object::{Code, Symbol};
 use std::collections::{HashMap, HashSet};
 use unwind::{
-    ACTION_CATCH, ACTION_CLEANUP, ACTION_GENERIC_PARAM_CHECK, ACTION_PASS_THROUGH, ACTION_RESUME,
-    FrameDesc, FunctionPlan, Known, LocalSite, UNWIND_CATCH_RT_ID, UNWIND_IN_TAIL_DROP_RT_ID,
-    UNWIND_RAISE_RT_ID, UNWIND_RESUME_RT_ID, UNWIND_UNWINDING_RT_ID, UNWIND_CAUGHT_RT_ID,
-    UnwindFacts, check_after, count_calls_in_body,
+    ACTION_BARRIER_ALLOW_CATCH, ACTION_CATCH, ACTION_CATCH_WRAPPER, ACTION_CLEANUP,
+    ACTION_GENERIC_PARAM_CHECK, ACTION_PASS_THROUGH, ACTION_RESUME, FrameDesc, FunctionPlan, Known,
+    LocalSite, UNWIND_CATCH_RT_ID, UNWIND_CAUGHT_RT_ID, UNWIND_IN_TAIL_DROP_RT_ID,
+    UNWIND_RAISE_RT_ID, UNWIND_RESUME_RT_ID, UNWIND_UNWINDING_RT_ID, UnwindFacts, check_after,
+    count_calls_in_body,
 };
 
 #[derive(Drop)]
 pub struct CodegenUnwind {
     pub(crate) plan: UnwindPlan,
     pub(crate) has_generics: bool,
+    pub(crate) crate_unwinds: bool,
+    pub(crate) is_catch_wrapper: bool,
     pub(crate) call_index: usize,
     pub(crate) tail_depth: usize,
     pub(crate) last_call_ret_off: Option<u32>,
@@ -40,7 +43,12 @@ pub enum UnwindPlan {
 }
 
 impl CodegenUnwind {
-    pub fn from_plan(plan: FunctionPlan, has_generics: bool) -> Self {
+    pub fn from_plan(
+        plan: FunctionPlan,
+        has_generics: bool,
+        crate_unwinds: bool,
+        is_catch_wrapper: bool,
+    ) -> Self {
         let plan = match plan {
             FunctionPlan::Barrier | FunctionPlan::AsRust(unwind::Role::LeavesPoll { .. }) => {
                 UnwindPlan::Barrier
@@ -61,6 +69,8 @@ impl CodegenUnwind {
         CodegenUnwind {
             plan,
             has_generics,
+            crate_unwinds,
+            is_catch_wrapper,
             call_index: 0,
             tail_depth: 0,
             last_call_ret_off: None,
@@ -69,7 +79,12 @@ impl CodegenUnwind {
     }
 
     pub fn from_facts(id: ItemId, function: &Function<'_>, facts: &UnwindFacts) -> Self {
-        CodegenUnwind::from_plan(facts.plan(id, function), function.generics.parameter_count > 0)
+        CodegenUnwind::from_plan(
+            facts.plan(id, function),
+            function.generics.parameter_count > 0,
+            true,
+            unwind::is_catch_wrapper(id),
+        )
     }
 
     pub fn needs_table(&self) -> bool {
@@ -217,6 +232,11 @@ impl<'a> Codegen<'a> {
             SiteKind::Barrier
         };
 
+        let is_wrapper_call = !never_unwinds
+            && self
+                .unwind
+                .as_ref()
+                .is_some_and(|u| u.is_catch_wrapper && u.tail_depth == 0);
         if let Some(check) = check {
             let unwind::CheckMatch {
                 flag: _,
@@ -227,12 +247,36 @@ impl<'a> Codegen<'a> {
                 tail_calls,
             } = check;
             walk.go_to(next_rest);
+            if is_wrapper_call && !matches!(kind, SiteKind::Catch) {
+                self.call(local, callee, arguments)?;
+                let call_ret_off = self.take_call_ret();
+                self.free_temporaries(depth);
+                self.emit_after_call(scopes, deliver, &addresses, depth)?;
+                self.record_wrapper_site(call_ret_off);
+                if let Some(unwind) = &mut self.unwind {
+                    unwind.call_index =
+                        unwind.call_index.saturating_add(1).saturating_add(tail_calls);
+                }
+                return Ok(());
+            }
             match kind {
                 SiteKind::Barrier => {
                     self.call(local, callee, arguments)?;
-                    let _ = self.take_call_ret();
+                    let call_ret_off = self.take_call_ret();
                     self.free_temporaries(depth);
                     self.emit_after_call(scopes, deliver, &addresses, depth)?;
+                    if let (Some(call_ret_off), Some(unwind)) = (call_ret_off, &mut self.unwind) {
+                        if !never_unwinds && unwind.crate_unwinds && unwind.tail_depth == 0 {
+                            unwind.sites.push(LocalSite {
+                                symbol: Symbol::Function(self.id),
+                                call_ret_off,
+                                pad_off: 0,
+                                frame_desc: FrameDesc::baseline(),
+                                action: ACTION_BARRIER_ALLOW_CATCH,
+                                params: Vec::new(),
+                            });
+                        }
+                    }
                     if let Some(unwind) = &mut self.unwind {
                         unwind.call_index =
                             unwind.call_index.saturating_add(1).saturating_add(tail_calls);
@@ -298,8 +342,26 @@ impl<'a> Codegen<'a> {
             self.call(local, callee, arguments)?;
             let call_ret_off = self.take_call_ret();
             self.free_temporaries(depth);
+            if is_wrapper_call && !matches!(kind, SiteKind::Catch) {
+                self.record_wrapper_site(call_ret_off);
+                return Ok(());
+            }
             match kind {
-                SiteKind::Barrier => Ok(()),
+                SiteKind::Barrier => {
+                    if let (Some(call_ret_off), Some(unwind)) = (call_ret_off, &mut self.unwind) {
+                        if !never_unwinds && unwind.crate_unwinds && unwind.tail_depth == 0 {
+                            unwind.sites.push(LocalSite {
+                                symbol: Symbol::Function(self.id),
+                                call_ret_off,
+                                pad_off: 0,
+                                frame_desc: FrameDesc::baseline(),
+                                action: ACTION_BARRIER_ALLOW_CATCH,
+                                params: Vec::new(),
+                            });
+                        }
+                    }
+                    Ok(())
+                }
                 SiteKind::Catch => {
                     let after_pad = self.fresh_label();
                     let to_after = after_pad.label();
@@ -333,6 +395,19 @@ impl<'a> Codegen<'a> {
                     Ok(())
                 }
             }
+        }
+    }
+
+    fn record_wrapper_site(&mut self, call_ret_off: Option<u32>) {
+        if let (Some(call_ret_off), Some(unwind)) = (call_ret_off, &mut self.unwind) {
+            unwind.sites.push(LocalSite {
+                symbol: Symbol::Function(self.id),
+                call_ret_off,
+                pad_off: 0,
+                frame_desc: FrameDesc::baseline(),
+                action: ACTION_CATCH_WRAPPER,
+                params: Vec::new(),
+            });
         }
     }
 

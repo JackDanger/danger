@@ -17,8 +17,8 @@ use mir::Function;
 use object::{Code, Runtime, Symbol};
 use std::collections::{HashMap, HashSet};
 use unwind::{
-    ACTION_CLEANUP, ACTION_PASS_THROUGH, ACTION_RESUME, FrameDesc, Known, LocalSite,
-    UNWIND_RESUME_RT_ID,
+    ACTION_CATCH_WRAPPER, ACTION_CLEANUP, ACTION_PASS_THROUGH, ACTION_RESUME, FrameDesc, Known,
+    LocalSite, UNWIND_RESUME_RT_ID,
 };
 use x64_backend::{Compiled, Signatures};
 
@@ -43,6 +43,8 @@ impl Backend {
         table: bool,
         emit_sites: bool,
         has_unwound: bool,
+        pass_action: u8,
+        is_catch_wrapper: bool,
     ) -> Option<(Compiled, Vec<LocalSite>)> {
         self.pad_all(false);
         let first = self.compile_once_unwinding(
@@ -53,6 +55,8 @@ impl Backend {
             table,
             emit_sites,
             has_unwound,
+            pass_action,
+            is_catch_wrapper,
         );
         if !self.allocator.needs_padding {
             return first;
@@ -66,6 +70,8 @@ impl Backend {
             table,
             emit_sites,
             has_unwound,
+            pass_action,
+            is_catch_wrapper,
         )
     }
 
@@ -78,6 +84,8 @@ impl Backend {
         table: bool,
         emit_sites: bool,
         has_unwound: bool,
+        pass_action: u8,
+        is_catch_wrapper: bool,
     ) -> Option<(Compiled, Vec<LocalSite>)> {
         self.reached = Reached::Header;
         let slots = from_mir::read(
@@ -94,7 +102,8 @@ impl Backend {
         if !self.promoter.run(&mut self.reader.l.b, 3, true) {
             return None;
         }
-        let (code, sites) = self.finish_unwinding(id, emit_sites, has_unwound)?;
+        let (code, sites) =
+            self.finish_unwinding(id, emit_sites, has_unwound, pass_action, is_catch_wrapper)?;
         Some((Compiled { code, slots }, sites))
     }
 
@@ -104,14 +113,30 @@ impl Backend {
         written: &mut specializer::Written<'_, '_>,
         emit_sites: bool,
         has_unwound: bool,
+        pass_action: u8,
+        is_catch_wrapper: bool,
     ) -> Option<(Code, Vec<LocalSite>)> {
         self.pad_all(false);
-        let first = self.compile_code_once_unwinding(id, written, emit_sites, has_unwound);
+        let first = self.compile_code_once_unwinding(
+            id,
+            written,
+            emit_sites,
+            has_unwound,
+            pass_action,
+            is_catch_wrapper,
+        );
         if !self.allocator.needs_padding {
             return first;
         }
         self.pad_all(true);
-        self.compile_code_once_unwinding(id, written, emit_sites, has_unwound)
+        self.compile_code_once_unwinding(
+            id,
+            written,
+            emit_sites,
+            has_unwound,
+            pass_action,
+            is_catch_wrapper,
+        )
     }
 
     fn compile_code_once_unwinding(
@@ -120,6 +145,8 @@ impl Backend {
         written: &mut specializer::Written<'_, '_>,
         emit_sites: bool,
         has_unwound: bool,
+        pass_action: u8,
+        is_catch_wrapper: bool,
     ) -> Option<(Code, Vec<LocalSite>)> {
         written.show();
         if !from_code::read(written, &mut self.reader) {
@@ -142,7 +169,7 @@ impl Backend {
         if !has_unwound && !self.unroll_again() {
             return None;
         }
-        self.finish_unwinding(id, emit_sites, has_unwound)
+        self.finish_unwinding(id, emit_sites, has_unwound, pass_action, is_catch_wrapper)
     }
 
     fn finish_unwinding(
@@ -150,6 +177,8 @@ impl Backend {
         id: ItemId,
         emit_sites: bool,
         has_unwound: bool,
+        pass_action: u8,
+        is_catch_wrapper: bool,
     ) -> Option<(Code, Vec<LocalSite>)> {
         self.reader.l.b.forget_links();
         self.recaller.recall(&mut self.reader.l.b);
@@ -169,7 +198,14 @@ impl Backend {
 
         let count = self.reader.l.b.position();
         let (call_plans, actions) = if emit_sites {
-            classify_calls(&self.reader.l.b, &self.sweeper, count, has_unwound)?
+            classify_calls(
+                &self.reader.l.b,
+                &self.sweeper,
+                count,
+                has_unwound,
+                pass_action,
+                is_catch_wrapper,
+            )?
         } else {
             (vec![CallPlan::Normal; count as usize], Vec::new())
         };
@@ -328,6 +364,8 @@ fn classify_calls(
     s: &crate::sweep::Sweeper,
     count: u32,
     has_unwound: bool,
+    pass_action: u8,
+    is_catch_wrapper: bool,
 ) -> Option<(Vec<CallPlan>, Vec<(u32, u8)>)> {
     let n = count as usize;
     let mut plans = vec![CallPlan::Normal; n];
@@ -340,7 +378,8 @@ fn classify_calls(
             if op.kind != Kind::Call {
                 continue;
             }
-            if known_call(b, op).is_some_and(|k| matches!(k, Known::Unwound | Known::Resume)) {
+            let kc = known_call(b, op);
+            if kc.is_some_and(|k| matches!(k, Known::Unwound | Known::Resume)) {
                 return None;
             }
             if is_trap_call(b, op) {
@@ -349,7 +388,12 @@ fn classify_calls(
                 let tag = next_tag;
                 next_tag += 1;
                 plans[pos as usize] = CallPlan::PassCall(tag);
-                actions.push((tag, ACTION_PASS_THROUGH));
+                let action = if is_catch_wrapper {
+                    ACTION_CATCH_WRAPPER
+                } else {
+                    pass_action
+                };
+                actions.push((tag, action));
             }
         }
         return Some((plans, actions));
@@ -390,8 +434,8 @@ fn classify_calls(
 
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_bbs];
     let mut bb_has_resume = vec![false; num_bbs];
-    let mut bb_has_normal_exit = vec![false; num_bbs];
-    let mut bb_has_call = vec![false; num_bbs];
+    let mut bb_has_return = vec![false; num_bbs];
+    let mut bb_has_non_trap_call = vec![false; num_bbs];
     let mut bb_has_unwound = vec![false; num_bbs];
     let mut unwound_positions = Vec::new();
     for bb in 0..num_bbs {
@@ -400,8 +444,11 @@ fn classify_calls(
         for pos in bb_starts[bb]..end {
             let op = b.op(pos as u32);
             if op.kind == Kind::Call {
-                bb_has_call[bb] = true;
-                match known_call(b, op) {
+                let kc = known_call(b, op);
+                if !is_trap_call(b, op) {
+                    bb_has_non_trap_call[bb] = true;
+                }
+                match kc {
                     Some(Known::Unwound) => {
                         bb_has_unwound[bb] = true;
                         unwound_positions.push(pos);
@@ -412,7 +459,6 @@ fn classify_calls(
                         break;
                     }
                     _ if op.x == FOR_GOOD => {
-                        bb_has_normal_exit[bb] = true;
                         falls_out = false;
                     }
                     _ => {}
@@ -426,8 +472,10 @@ fn classify_calls(
                 if let Some(&target) = label_to_bb.get(&op.c) {
                     succs[bb].push(target);
                 }
-            } else if op.kind == Kind::Return || op.kind == Kind::Unreachable {
-                bb_has_normal_exit[bb] = true;
+            } else if op.kind == Kind::Return {
+                bb_has_return[bb] = true;
+                falls_out = false;
+            } else if op.kind == Kind::Unreachable {
                 falls_out = false;
             }
         }
@@ -436,34 +484,119 @@ fn classify_calls(
         }
     }
 
-    let mut reaches_resume = bb_has_resume.clone();
-    let mut reaches_normal = bb_has_normal_exit.clone();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bb in 0..num_bbs {
-            let mut r = reaches_resume[bb];
-            let mut m = reaches_normal[bb];
-            for &succ in &succs[bb] {
-                if !bb_has_unwound[bb] {
-                    r |= reaches_resume[succ];
+    let mut unwound_edges: Vec<Option<(usize, usize)>> = vec![None; num_bbs];
+    for &u_pos in &unwound_positions {
+        let bb = op_bb[u_pos];
+        if unwound_edges[bb].is_some() || bb + 1 >= num_bbs {
+            return None;
+        }
+        let mut flag_vals: HashSet<u32> = HashSet::new();
+        let mut flag_vars: HashSet<u32> = HashSet::new();
+        flag_vals.insert(u_pos as u32);
+        let end = bb_ends[bb];
+        let mut branch_pos = None;
+        for pos in (u_pos + 1)..end {
+            let op = b.op(pos as u32);
+            if op.kind == Kind::Extend && op.x == 0 && flag_vals.contains(&op.a) {
+                flag_vals.insert(pos as u32);
+            } else if op.kind == Kind::Set && op.c >= count {
+                let var = op.c - count;
+                if flag_vals.contains(&op.a) {
+                    flag_vars.insert(var);
+                } else {
+                    flag_vars.remove(&var);
                 }
-                m |= reaches_normal[succ];
+            } else if op.kind == Kind::Get && flag_vars.contains(&b.entry(op.c).number) {
+                flag_vals.insert(pos as u32);
+            } else if op.kind == Kind::Branch {
+                branch_pos = Some(pos);
             }
-            if r != reaches_resume[bb] || m != reaches_normal[bb] {
-                reaches_resume[bb] = r;
-                reaches_normal[bb] = m;
-                changed = true;
+        }
+        let b_pos = branch_pos?;
+        if b_pos + 1 != end {
+            return None;
+        }
+        let branch_op = b.op(b_pos as u32);
+        let target_bb = *label_to_bb.get(&branch_op.c)?;
+        let fall_bb = bb + 1;
+        let const_val = |v: u32| -> Option<u64> {
+            let op = b.op(v);
+            if op.kind == Kind::Constant {
+                Some((op.c as u64) | ((op.d as u64) << 32))
+            } else {
+                None
+            }
+        };
+        let compared = if flag_vals.contains(&branch_op.a) {
+            const_val(branch_op.b)
+        } else if flag_vals.contains(&branch_op.b) {
+            const_val(branch_op.a)
+        } else {
+            None
+        };
+        let edges = match (compared, branch_op.x) {
+            (Some(0), NOT_EQUAL) | (Some(1), EQUAL) => (fall_bb, target_bb),
+            (Some(0), EQUAL) | (Some(1), NOT_EQUAL) => (target_bb, fall_bb),
+            _ => return None,
+        };
+        unwound_edges[bb] = Some(edges);
+    }
+
+    let mut in_normal = vec![false; num_bbs];
+    let mut worklist = vec![0usize];
+    in_normal[0] = true;
+    while let Some(bb) = worklist.pop() {
+        if let Some((normal_succ, _)) = unwound_edges[bb] {
+            if !in_normal[normal_succ] {
+                in_normal[normal_succ] = true;
+                worklist.push(normal_succ);
+            }
+        } else {
+            for &succ in &succs[bb] {
+                if !in_normal[succ] {
+                    in_normal[succ] = true;
+                    worklist.push(succ);
+                }
+            }
+        }
+    }
+
+    let mut in_tail = vec![false; num_bbs];
+    for bb in 0..num_bbs {
+        if let Some((_, tail_succ)) = unwound_edges[bb] {
+            if !in_tail[tail_succ] {
+                in_tail[tail_succ] = true;
+                worklist.push(tail_succ);
+            }
+        }
+    }
+    while let Some(bb) = worklist.pop() {
+        for &succ in &succs[bb] {
+            if !in_tail[succ] {
+                in_tail[succ] = true;
+                worklist.push(succ);
             }
         }
     }
 
     let mut resume_vars: HashSet<u32> = HashSet::new();
     for bb in 0..num_bbs {
-        if bb_has_call[bb] && !bb_has_unwound[bb] && reaches_resume[bb] && reaches_normal[bb] {
+        if bb_has_unwound[bb] && in_tail[bb] {
             return None;
         }
-        if reaches_resume[bb] && !reaches_normal[bb] {
+        if bb_has_resume[bb] && !in_tail[bb] {
+            return None;
+        }
+        if in_normal[bb]
+            && in_tail[bb]
+            && (bb_has_non_trap_call[bb]
+                || bb_has_resume[bb]
+                || bb_has_return[bb]
+                || bb_has_unwound[bb])
+        {
+            return None;
+        }
+        if in_tail[bb] {
             for pos in bb_starts[bb]..bb_ends[bb] {
                 let op = b.op(pos as u32);
                 if op.kind == Kind::Get {
@@ -511,17 +644,19 @@ fn classify_calls(
         }
         let c_pos = c_pos_opt?;
         let c_op = b.op(c_pos as u32);
-        if c_op.x == FOR_GOOD || !paired_calls.insert(c_pos) {
-            return None;
-        }
-        if reaches_resume[op_bb[c_pos]] && !reaches_normal[op_bb[c_pos]] {
+        if c_op.x == FOR_GOOD || !paired_calls.insert(c_pos) || in_tail[op_bb[c_pos]] {
             return None;
         }
         let tag = next_tag;
         next_tag += 1;
         plans[c_pos] = CallPlan::CheckedCall(tag);
         plans[u_pos] = CallPlan::UnwoundCall(tag);
-        actions.push((tag, ACTION_CLEANUP));
+        let action = if is_catch_wrapper {
+            ACTION_CATCH_WRAPPER
+        } else {
+            ACTION_CLEANUP
+        };
+        actions.push((tag, action));
     }
 
     for pos in 1..n {
@@ -532,7 +667,8 @@ fn classify_calls(
         if op.kind != Kind::Call {
             continue;
         }
-        match known_call(b, op) {
+        let kc = known_call(b, op);
+        match kc {
             Some(Known::Resume) => {
                 let tag = next_tag;
                 next_tag += 1;
@@ -543,14 +679,19 @@ fn classify_calls(
             _ if is_trap_call(b, op) => {
                 plans[pos] = CallPlan::IgnoreTrap;
             }
-            _ if reaches_resume[op_bb[pos]] && !reaches_normal[op_bb[pos]] => {
+            _ if in_tail[op_bb[pos]] => {
                 plans[pos] = CallPlan::TailBarrier;
             }
             _ => {
                 let tag = next_tag;
                 next_tag += 1;
                 plans[pos] = CallPlan::PassCall(tag);
-                actions.push((tag, ACTION_PASS_THROUGH));
+                let action = if is_catch_wrapper {
+                    ACTION_CATCH_WRAPPER
+                } else {
+                    pass_action
+                };
+                actions.push((tag, action));
             }
         }
     }

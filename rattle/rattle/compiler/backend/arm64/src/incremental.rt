@@ -280,13 +280,14 @@ impl CanonCallees {
     }
 }
 
-fn is_catch_entry(id: ItemId) -> bool {
-    let catch_unwind = ItemId::root("std").child("panic").child("catch_unwind");
-    let attempt = ItemId::root("core")
-        .child("panicking")
-        .child("unwind")
-        .child("attempt");
-    id == catch_unwind || id == attempt
+fn is_catch_entry(id: ItemId, funcs: &HashMap<u64, FuncEntry>) -> bool {
+    if unwind::is_catch_entry(id) {
+        return true;
+    }
+    funcs.get(&id.to_bits()).is_some_and(|e| {
+        let name = e.named().name().as_str();
+        name.starts_with("std::lang::rust::thread::") || name.starts_with("std::thread::")
+    })
 }
 
 /// Persistent syscall name interner.
@@ -796,6 +797,7 @@ fn translate_item_key(
     canon_callees: &mut CanonCallees,
     canon_syscalls: &mut CanonSyscalls,
     c2canon: &mut HashMap<Concrete, u32>,
+    funcs: &HashMap<u64, FuncEntry>,
     propagate_abort: bool,
 ) -> Result<CanonTarget, String> {
     if key.kind == KIND_FUNCTION {
@@ -806,7 +808,7 @@ fn translate_item_key(
         for &a in &callee.args {
             cargs.push(canon_types.from_concrete(types, a, c2canon));
         }
-        let abort_caller = propagate_abort && is_catch_entry(callee.id);
+        let abort_caller = propagate_abort && is_catch_entry(callee.id, funcs);
         let ccid = canon_callees.intern_mode(callee.id, cargs, abort_caller);
         Ok(CanonTarget::Function(ccid))
     } else if key.kind == KIND_DESCRIPTOR {
@@ -817,7 +819,8 @@ fn translate_item_key(
         for &a in &callee.args {
             cargs.push(canon_types.from_concrete(types, a, c2canon));
         }
-        let ccid = canon_callees.intern(callee.id, cargs);
+        let abort_caller = propagate_abort && is_catch_entry(callee.id, funcs);
+        let ccid = canon_callees.intern_mode(callee.id, cargs, abort_caller);
         Ok(CanonTarget::Descriptor(ccid))
     } else if key.kind == KIND_TABLE {
         let Some(&concrete) = tmp.tables.get(key.id as usize) else {
@@ -856,6 +859,7 @@ fn translate_code_buf(
     canon_callees: &mut CanonCallees,
     canon_syscalls: &mut CanonSyscalls,
     c2canon: &mut HashMap<Concrete, u32>,
+    funcs: &HashMap<u64, FuncEntry>,
     propagate_abort: bool,
 ) -> Result<CachedCode, String> {
     let bytes = words_to_le_bytes(&buf.words);
@@ -872,6 +876,7 @@ fn translate_code_buf(
                 canon_callees,
                 canon_syscalls,
                 c2canon,
+                funcs,
                 propagate_abort,
             )?;
             seen_targets.insert(target);
@@ -896,6 +901,7 @@ fn translate_code_buf(
                 canon_callees,
                 canon_syscalls,
                 c2canon,
+                funcs,
                 propagate_abort,
             )?;
             if seen_targets.insert(target) {
@@ -925,6 +931,8 @@ fn translate_encoded_data(
     canon_callees: &mut CanonCallees,
     canon_syscalls: &mut CanonSyscalls,
     c2canon: &mut HashMap<Concrete, u32>,
+    funcs: &HashMap<u64, FuncEntry>,
+    propagate_abort: bool,
 ) -> Result<CachedData, String> {
     let mut relocs = Vec::with_capacity(enc.relocs.len());
     let mut seen_targets: HashSet<CanonTarget> = HashSet::new();
@@ -939,7 +947,8 @@ fn translate_encoded_data(
                 canon_callees,
                 canon_syscalls,
                 c2canon,
-                false,
+                funcs,
+                propagate_abort,
             )?;
             seen_targets.insert(target);
             relocs.push(CanonPtrReloc {
@@ -963,7 +972,8 @@ fn translate_encoded_data(
                 canon_callees,
                 canon_syscalls,
                 c2canon,
-                false,
+                funcs,
+                propagate_abort,
             )?;
             if seen_targets.insert(target) {
                 extra_deps.push(target);
@@ -1451,6 +1461,7 @@ impl Arm64Incremental {
             || self.last_unwind_texts.as_slice() != unwind_texts
         {
             self.func_cache.clear();
+            self.static_cache.clear();
             self.last_was_unwinding = true;
             self.last_as_rust = as_rust;
             self.last_crate_unwinds = crate_unwinds.to_vec();
@@ -1657,6 +1668,7 @@ impl Arm64Incremental {
                                 canon_callees: &mut self.canon_callees,
                                 canon_syscalls: &mut self.canon_syscalls,
                                 foreign_adapter_ids: &self.foreign_adapter_ids,
+                                funcs: &self.funcs,
                                 armv80_atomics,
                                 short_branches,
                             },
@@ -1687,6 +1699,7 @@ impl Arm64Incremental {
                             canon_callees: &mut self.canon_callees,
                             canon_syscalls: &mut self.canon_syscalls,
                             foreign_adapter_ids: &self.foreign_adapter_ids,
+                            funcs: &self.funcs,
                             armv80_atomics,
                             short_branches,
                         };
@@ -1756,6 +1769,8 @@ impl Arm64Incremental {
                             &mut self.canon_callees,
                             &mut self.canon_syscalls,
                             &mut c_to_canon,
+                            &self.funcs,
+                            false,
                         )?;
                         if let Some(slot) = self.table_cache.get_mut(ctid as usize) {
                             *slot = Some(cdata);
@@ -1807,6 +1822,9 @@ impl Arm64Incremental {
                         if let Declaration::Static(st) = decl {
                             let mut tmp = Interner::new();
                             let enc = data::encode_static(&mut types, &st, &mut tmp)?;
+                            let propagate_abort = unwind_opt.is_some_and(|(_, cu)| {
+                                !cu.get(entry.crate_idx).copied().unwrap_or(true)
+                            });
                             let cdata = translate_encoded_data(
                                 enc,
                                 true,
@@ -1816,6 +1834,8 @@ impl Arm64Incremental {
                                 &mut self.canon_callees,
                                 &mut self.canon_syscalls,
                                 &mut c_to_canon,
+                                &self.funcs,
+                                propagate_abort,
                             )?;
                             self.static_cache.insert(
                                 sid_bits,

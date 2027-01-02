@@ -17,9 +17,9 @@ use assembler::{Assembler, Condition, LockedOp, Register, ShiftOp, Width};
 use base::{ItemId, Name};
 use object::{Code, Contents, Data, Declaration, Definition, Marker, Object, Runtime, Symbol};
 use unwind::{
-    ACTION_CATCH, ACTION_CLEANUP, ACTION_GENERIC_PARAM_CHECK, ACTION_RESUME, ACTION_ROOT_CATCH,
-    BARRIER_MSG_ID, DROP_ALWAYS, DROP_NEVER, FRAME_BASELINE, FRAME_OPTIMIZING_LOWERED, FrameDesc,
-    LocalSite, PANIC_IN_MAIN,
+    ACTION_BARRIER_ALLOW_CATCH, ACTION_CATCH, ACTION_CATCH_WRAPPER, ACTION_CLEANUP,
+    ACTION_GENERIC_PARAM_CHECK, ACTION_RESUME, ACTION_ROOT_CATCH, BARRIER_MSG_ID, DROP_ALWAYS,
+    DROP_NEVER, FRAME_BASELINE, FRAME_OPTIMIZING_LOWERED, FrameDesc, LocalSite, PANIC_IN_MAIN,
     PANICS_IN_FLIGHT_ID, UNWIND_CATCH_DISCARD_RT_ID, UNWIND_CATCH_RT_ID, UNWIND_CAUGHT_RT_ID,
     UNWIND_IN_TAIL_DROP_RT_ID, UNWIND_RAISE_RT_ID, UNWIND_RESUME_RT_ID, UNWIND_ROOT_ID,
     UNWIND_STATE_TLS_ID, UNWIND_TABLES_ID, UNWIND_UNWINDING_RT_ID,
@@ -149,7 +149,7 @@ pub fn unwind_object(main: Declaration) -> (Object, LocalSite) {
         fn_def(UNWIND_UNWINDING_RT_ID(), "__rattle_unwind_unwinding", unwinding_fn()),
         fn_def(intern_id, "__rattle_unwind_table_intern", call_table_intern()),
         fn_def(method_entry_id, "__rattle_unwind_table_method_entry", call_table_method_entry()),
-        fn_def(witness_id, "__rattle_unwind_build_drop_witness", build_drop_witness(find_type_id, intern_id, witness_id)),
+        fn_def(witness_id, "__rattle_unwind_build_drop_witness", build_drop_witness(find_type_id, is_drop_id, intern_id, witness_id)),
         fn_def(drop_tbl_id, "__rattle_unwind_drop_by_table", drop_by_table(find_type_id, is_drop_id, witness_id, method_entry_id, drop_tbl_id)),
         fn_def(UNWIND_IN_TAIL_DROP_RT_ID(), "__rattle_unwind_in_tail_drop", in_tail_drop_fn(drop_tbl_id)),
         fn_def(UNWIND_ROOT_ID(), "__rattle_unwind_root", root_code),
@@ -552,6 +552,10 @@ fn raise_fn(
     let to_check_params = check_params.label();
     let params_loop = asm.new_label();
     let to_params_loop = params_loop.label();
+    let check_catch_caller = asm.new_label();
+    let to_check_catch_caller = check_catch_caller.label();
+    let catch_caller_loop = asm.new_label();
+    let to_catch_caller_loop = catch_caller_loop.label();
     let step_p1 = asm.new_label();
     let to_step_p1 = step_p1.label();
     let go_phase2 = asm.new_label();
@@ -617,13 +621,49 @@ fn raise_fn(
     asm.emit(Mov(R13, Reg(Rax)));
     asm.emit(Store(Width::Bits64, at(Rsp, 128), Rax));
     asm.emit(Load(Rcx, Width::Bits8, at(R13, 12)));
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_BARRIER_ALLOW_CATCH as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_CATCH_WRAPPER as i32)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
     asm.emit(Alu(Cmp, Rcx, Imm(ACTION_CATCH as i32)));
-    asm.jump(JumpIf(Condition::Equal), to_phase2);
+    asm.jump(JumpIf(Condition::Equal), to_check_catch_caller);
     asm.emit(Alu(Cmp, Rcx, Imm(ACTION_ROOT_CATCH as i32)));
     asm.jump(JumpIf(Condition::Equal), to_phase2);
     asm.emit(Alu(Cmp, Rcx, Imm(ACTION_GENERIC_PARAM_CHECK as i32)));
     asm.jump(JumpIf(Condition::Equal), to_check_params);
     asm.jump(Jump, to_step_p1);
+
+    asm.bind(check_catch_caller);
+    asm.emit(Mov(Rax, Imm(16)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 120), Rax));
+
+    asm.bind(catch_caller_loop);
+    asm.refer(LoadAddress(Rsi), Symbol::Static(UNWIND_TABLES_ID()));
+    asm.emit(Load(Rdx, Width::Bits32, at(Rsi, 8)));
+    asm.emit(Alu(Add, Rsi, Reg(Rdx)));
+    asm.emit(Load(Rcx, Width::Bits32, at(R13, 8)));
+    asm.emit(Imul(Rcx, Imm(24)));
+    asm.emit(Alu(Add, Rsi, Reg(Rcx)));
+    asm.emit(Mov(Rdi, Reg(Rbx)));
+    asm.refer(Call, Symbol::Function(step_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.emit(Mov(Rdi, Mem(at(Rbx, CUR_RIP))));
+    asm.refer(LoadAddress(Rcx), Symbol::Marker(Marker::LoadAddress));
+    asm.emit(Alu(Sub, Rdi, Reg(Rcx)));
+    asm.refer(Call, Symbol::Function(lookup_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.emit(Load(Rcx, Width::Bits8, at(Rax, 12)));
+    asm.emit(Alu(Cmp, Rcx, Imm(ACTION_CATCH_WRAPPER as i32)));
+    asm.jump(JumpIf(Condition::NotEqual), to_phase2);
+    asm.emit(Mov(R13, Reg(Rax)));
+    asm.emit(Mov(Rcx, Mem(at(Rsp, 120))));
+    asm.emit(Alu(Sub, Rcx, Imm(1)));
+    asm.emit(Store(Width::Bits64, at(Rsp, 120), Rcx));
+    asm.emit(Alu(Cmp, Rcx, Imm(0)));
+    asm.jump(JumpIf(Condition::Equal), to_abort);
+    asm.jump(Jump, to_catch_caller_loop);
 
     asm.bind(check_params);
     asm.emit(Mov(R8, Mem(at(Rbx, CUR_RBP))));
@@ -899,7 +939,12 @@ fn call_table_method_entry() -> Code {
     asm.finish_short()
 }
 
-fn build_drop_witness(find_type_id: ItemId, intern_id: ItemId, witness_id: ItemId) -> Code {
+fn build_drop_witness(
+    find_type_id: ItemId,
+    is_drop_id: ItemId,
+    intern_id: ItemId,
+    witness_id: ItemId,
+) -> Code {
     let mut asm = Assembler::new();
     let fail = asm.new_label();
     let to_fail = fail.label();
@@ -909,8 +954,12 @@ fn build_drop_witness(find_type_id: ItemId, intern_id: ItemId, witness_id: ItemI
     let to_not_const = not_const.label();
     let not_arr = asm.new_label();
     let to_not_arr = not_arr.label();
+    let not_simd = asm.new_label();
+    let to_not_simd = not_simd.label();
     let named = asm.new_label();
     let to_named = named.label();
+    let check_copy = asm.new_label();
+    let to_check_copy = check_copy.label();
     let loop_top = asm.new_label();
     let to_loop = loop_top.label();
     let store_part = asm.new_label();
@@ -918,7 +967,7 @@ fn build_drop_witness(find_type_id: ItemId, intern_id: ItemId, witness_id: ItemI
     let do_intern = asm.new_label();
     let to_intern = do_intern.label();
 
-    asm.emit(Alu(Sub, Rsp, Imm(200)));
+    asm.emit(Alu(Sub, Rsp, Imm(392)));
     asm.emit(Store(Width::Bits64, at(Rsp, 0), Rbx));
     asm.emit(Store(Width::Bits64, at(Rsp, 8), R12));
     asm.emit(Store(Width::Bits64, at(Rsp, 16), R13));
@@ -982,6 +1031,18 @@ fn build_drop_witness(find_type_id: ItemId, intern_id: ItemId, witness_id: ItemI
     asm.jump(Jump, to_done);
 
     asm.bind(not_arr);
+    asm.emit(Alu(Cmp, Rax, Imm(2)));
+    asm.jump(JumpIf(Condition::NotEqual), to_not_simd);
+    asm.emit(Mov(Rdi, Mem(at(R12, TABLE_ARGUMENTS))));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    asm.refer(Call, Symbol::Function(is_drop_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_copy);
+    asm.jump(Jump, to_fail);
+
+    asm.bind(not_simd);
+    asm.emit(Alu(Cmp, Rax, Imm(3)));
+    asm.jump(JumpIf(Condition::Equal), to_copy);
     asm.emit(Alu(Cmp, Rax, Imm(4)));
     asm.jump(JumpIf(Condition::BelowOrEqual), to_fail);
 
@@ -995,13 +1056,13 @@ fn build_drop_witness(find_type_id: ItemId, intern_id: ItemId, witness_id: ItemI
 
     asm.emit(Load(Rcx, Width::Bits32, at(Rax, 12)));
     asm.emit(Alu(Cmp, Rcx, Imm(0)));
-    asm.jump(JumpIf(Condition::Equal), to_fail);
+    asm.jump(JumpIf(Condition::Equal), to_check_copy);
     asm.refer(LoadAddress(R9), Symbol::Marker(Marker::LoadAddress));
     asm.emit(Alu(Add, Rcx, Reg(R9)));
     asm.emit(Store(Width::Bits64, at(Rsp, 32), Rcx));
 
     asm.emit(Load(Rdx, Width::Bits32, at(Rax, 24)));
-    asm.emit(Alu(Cmp, Rdx, Imm(16)));
+    asm.emit(Alu(Cmp, Rdx, Imm(40)));
     asm.jump(JumpIf(Condition::Above), to_fail);
     asm.emit(Store(Width::Bits64, at(Rsp, 40), Rdx));
     asm.emit(Load(Rcx, Width::Bits32, at(Rax, 20)));
@@ -1052,6 +1113,13 @@ fn build_drop_witness(find_type_id: ItemId, intern_id: ItemId, witness_id: ItemI
     asm.refer(Call, Symbol::Function(intern_id));
     asm.jump(Jump, to_done);
 
+    asm.bind(check_copy);
+    asm.emit(Mov(Rdi, Reg(R12)));
+    asm.emit(Mov(Rsi, Reg(R13)));
+    asm.refer(Call, Symbol::Function(is_drop_id));
+    asm.emit(Alu(Cmp, Rax, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), to_copy);
+
     asm.bind(fail);
     asm.emit(Alu(Xor, Rax, Reg(Rax)));
 
@@ -1060,7 +1128,7 @@ fn build_drop_witness(find_type_id: ItemId, intern_id: ItemId, witness_id: ItemI
     asm.emit(Mov(R12, Mem(at(Rsp, 8))));
     asm.emit(Mov(R13, Mem(at(Rsp, 16))));
     asm.emit(Mov(Rbp, Mem(at(Rsp, 24))));
-    asm.emit(Alu(Add, Rsp, Imm(200)));
+    asm.emit(Alu(Add, Rsp, Imm(392)));
     asm.emit(Ret);
     asm.finish_short()
 }

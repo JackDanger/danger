@@ -14,11 +14,11 @@ use o3_graph::{Graph, Target};
 use object::{Runtime, Symbol};
 use std::collections::{HashMap, HashSet};
 use unwind::{
-    ACTION_CLEANUP, ACTION_PASS_THROUGH, ACTION_RESUME, FrameDesc, Known, LocalSite,
-    UNWIND_RESUME_RT_ID,
+    ACTION_CATCH_WRAPPER, ACTION_CLEANUP, ACTION_PASS_THROUGH, ACTION_RESUME, FrameDesc, Known,
+    LocalSite, UNWIND_RESUME_RT_ID,
 };
 use wide_x64_low::Func;
-use x64::{AluOp, Coding, Inst, Long, Mem, Op, RAX, Rm, RSP};
+use x64::{AluOp, Coding, Cond, Imm, Inst, Long, Mem, Op, RAX, Rm, RSP};
 use x64_asm::Item;
 
 const KEPT_REGS: [u32; 4] = [3, 5, 12, 13];
@@ -557,12 +557,74 @@ fn is_safe_gap_item(item: Item, is_based: bool) -> bool {
     }
 }
 
+fn op_dst_reg_mask(op: Op) -> u32 {
+    match op {
+        Op::Mov { dst, .. }
+        | Op::Const { dst, .. }
+        | Op::Movzx { dst, .. }
+        | Op::Movsx { dst, .. }
+        | Op::Movsxd { dst, .. }
+        | Op::Lea { dst, .. }
+        | Op::Alu { dst, .. }
+        | Op::Imul { dst, .. }
+        | Op::ImulImm { dst, .. }
+        | Op::Cmov { dst, .. }
+        | Op::FromXmm { dst, .. }
+        | Op::FloatToInt { dst, .. }
+        | Op::Signs { dst, .. }
+        | Op::Long {
+            op: Long::Signs { dst, .. },
+        }
+        | Op::Bits { dst, .. }
+        | Op::Three { dst, .. }
+        | Op::Rorx { dst, .. }
+        | Op::Bit { dst, .. } if dst.n < 32 => 1u32 << dst.n,
+        Op::AluTo {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::AluImm {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::Unary {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::Shift {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::ShiftCl {
+            dst: Rm::Reg { reg },
+            ..
+        }
+        | Op::Set {
+            dst: Rm::Reg { reg },
+            ..
+        } if reg.n < 32 => 1u32 << reg.n,
+        Op::Mulx { high, low, .. } => {
+            let mut m = 0u32;
+            if high.n < 32 {
+                m |= 1u32 << high.n;
+            }
+            if low.n < 32 {
+                m |= 1u32 << low.n;
+            }
+            m
+        }
+        _ => 0,
+    }
+}
+
 fn classify_items(
     graph: &Graph,
     items: &[Item],
     plan: &Plan,
     bases: &Bases,
     has_unwound: bool,
+    pass_action: u8,
+    is_catch_wrapper: bool,
 ) -> Option<(Vec<ItemPlan>, Vec<(u32, u8)>)> {
     let n = items.len();
     let mut plans = vec![ItemPlan::Normal; n];
@@ -574,9 +636,8 @@ fn classify_items(
             let (Item::Call { callee } | Item::CallVia { callee }) = items[idx] else {
                 continue;
             };
-            if known_of_callee(graph, callee)
-                .is_some_and(|k| matches!(k, Known::Unwound | Known::Resume))
-            {
+            let kc = known_of_callee(graph, callee);
+            if kc.is_some_and(|k| matches!(k, Known::Unwound | Known::Resume)) {
                 return None;
             }
             if is_trap_callee(graph, callee) {
@@ -585,7 +646,12 @@ fn classify_items(
                 let tag = next_tag;
                 next_tag += 1;
                 plans[idx] = ItemPlan::PassCall(tag);
-                actions.push((tag, ACTION_PASS_THROUGH));
+                let action = if is_catch_wrapper {
+                    ACTION_CATCH_WRAPPER
+                } else {
+                    pass_action
+                };
+                actions.push((tag, action));
             }
         }
         return Some((plans, actions));
@@ -635,8 +701,8 @@ fn classify_items(
 
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_bbs];
     let mut bb_has_resume = vec![false; num_bbs];
-    let mut bb_has_normal = vec![false; num_bbs];
-    let mut bb_has_call = vec![false; num_bbs];
+    let mut bb_has_return = vec![false; num_bbs];
+    let mut bb_has_non_trap_call = vec![false; num_bbs];
     let mut bb_has_unwound = vec![false; num_bbs];
     let mut unwound_idxs = Vec::new();
     for bb in 0..num_bbs {
@@ -644,8 +710,11 @@ fn classify_items(
         for idx in bb_starts[bb]..bb_ends[bb] {
             match items[idx] {
                 Item::Call { callee } | Item::CallVia { callee } => {
-                    bb_has_call[bb] = true;
-                    match known_of_callee(graph, callee) {
+                    let kc = known_of_callee(graph, callee);
+                    if !is_trap_callee(graph, callee) {
+                        bb_has_non_trap_call[bb] = true;
+                    }
+                    match kc {
                         Some(Known::Unwound) => {
                             bb_has_unwound[bb] = true;
                             unwound_idxs.push(idx);
@@ -656,7 +725,6 @@ fn classify_items(
                             break;
                         }
                         _ if is_trap_callee(graph, callee) => {
-                            bb_has_normal[bb] = true;
                             falls = false;
                         }
                         _ => {}
@@ -692,9 +760,12 @@ fn classify_items(
                 }
                 Item::Tail { .. }
                 | Item::Inst {
-                    inst: Inst::Ret | Inst::Ud2,
+                    inst: Inst::Ret,
                 } => {
-                    bb_has_normal[bb] = true;
+                    bb_has_return[bb] = true;
+                    falls = false;
+                }
+                Item::Inst { inst: Inst::Ud2 } => {
                     falls = false;
                 }
                 _ => {}
@@ -705,29 +776,168 @@ fn classify_items(
         }
     }
 
-    let mut reaches_resume = bb_has_resume.clone();
-    let mut reaches_normal = bb_has_normal.clone();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bb in 0..num_bbs {
-            let mut r = reaches_resume[bb];
-            let mut m = reaches_normal[bb];
-            for &succ in &succs[bb] {
-                if !bb_has_unwound[bb] {
-                    r |= reaches_resume[succ];
+    let mut unwound_edges: Vec<Option<(usize, usize)>> = vec![None; num_bbs];
+    for &u_idx in &unwound_idxs {
+        let bb = item_bb[u_idx];
+        if unwound_edges[bb].is_some() || bb + 1 >= num_bbs {
+            return None;
+        }
+        let end = bb_ends[bb];
+        let mut flag_regs: u32 = 1u32 << 0;
+        let mut tested_against: Option<i32> = None;
+        for idx in (u_idx + 1)..(end - 1) {
+            match items[idx] {
+                Item::Inst {
+                    inst: Inst::Op { op, .. },
+                } => match op {
+                    Op::Mov {
+                        dst,
+                        src: Rm::Reg { reg },
+                        ..
+                    }
+                    | Op::Movzx {
+                        dst,
+                        src: Rm::Reg { reg },
+                        ..
+                    } => {
+                        if dst.n < 32 {
+                            if reg.n < 32 && (flag_regs & (1u32 << reg.n)) != 0 {
+                                flag_regs |= 1u32 << dst.n;
+                            } else {
+                                flag_regs &= !(1u32 << dst.n);
+                            }
+                        }
+                    }
+                    Op::Test {
+                        a: Rm::Reg { reg: r1 },
+                        b: r2,
+                        ..
+                    } => {
+                        if r1.n == r2.n && r1.n < 32 && (flag_regs & (1u32 << r1.n)) != 0 {
+                            tested_against = Some(0);
+                        } else {
+                            tested_against = None;
+                        }
+                    }
+                    Op::AluImm {
+                        op: AluOp::Cmp,
+                        dst: Rm::Reg { reg },
+                        imm,
+                    } => {
+                        let val = match imm {
+                            Imm::I8 { bits } => bits as i32,
+                            Imm::I16 { bits } => bits as i32,
+                            Imm::I32 { bits } => bits as i32,
+                            Imm::I64 { value } => value,
+                        };
+                        if reg.n < 32
+                            && (flag_regs & (1u32 << reg.n)) != 0
+                            && (val == 0 || val == 1)
+                        {
+                            tested_against = Some(val);
+                        } else {
+                            tested_against = None;
+                        }
+                    }
+                    other => {
+                        flag_regs &= !op_dst_reg_mask(other);
+                        if matches!(
+                            other,
+                            Op::Alu { .. }
+                                | Op::AluTo { .. }
+                                | Op::AluImm { .. }
+                                | Op::Unary { .. }
+                                | Op::Shift { .. }
+                                | Op::ShiftCl { .. }
+                                | Op::Test { .. }
+                        ) {
+                            tested_against = None;
+                        }
+                    }
+                },
+                Item::Inst {
+                    inst: Inst::Pop { dst },
+                } => {
+                    if dst.n < 32 {
+                        flag_regs &= !(1u32 << dst.n);
+                    }
                 }
-                m |= reaches_normal[succ];
+                Item::Inst {
+                    inst: Inst::LeaRip { dst, .. },
+                }
+                | Item::AddrOf { dst, .. }
+                | Item::Address { dst, .. } => {
+                    if dst.n < 32 {
+                        flag_regs &= !(1u32 << dst.n);
+                    }
+                }
+                _ => {}
             }
-            if r != reaches_resume[bb] || m != reaches_normal[bb] {
-                reaches_resume[bb] = r;
-                reaches_normal[bb] = m;
-                changed = true;
+        }
+        let Item::Jcc { cond, to } = items[end - 1] else {
+            return None;
+        };
+        let target_bb = *label_to_bb.get(&to.id)?;
+        let fall_bb = bb + 1;
+        let edges = match (tested_against, cond) {
+            (Some(0), Cond::Ne) | (Some(1), Cond::E) => (fall_bb, target_bb),
+            (Some(0), Cond::E) | (Some(1), Cond::Ne) => (target_bb, fall_bb),
+            _ => return None,
+        };
+        unwound_edges[bb] = Some(edges);
+    }
+
+    let mut in_normal = vec![false; num_bbs];
+    let mut worklist = vec![0usize];
+    in_normal[0] = true;
+    while let Some(bb) = worklist.pop() {
+        if let Some((normal_succ, _)) = unwound_edges[bb] {
+            if !in_normal[normal_succ] {
+                in_normal[normal_succ] = true;
+                worklist.push(normal_succ);
+            }
+        } else {
+            for &succ in &succs[bb] {
+                if !in_normal[succ] {
+                    in_normal[succ] = true;
+                    worklist.push(succ);
+                }
             }
         }
     }
+
+    let mut in_tail = vec![false; num_bbs];
     for bb in 0..num_bbs {
-        if bb_has_call[bb] && !bb_has_unwound[bb] && reaches_resume[bb] && reaches_normal[bb] {
+        if let Some((_, tail_succ)) = unwound_edges[bb] {
+            if !in_tail[tail_succ] {
+                in_tail[tail_succ] = true;
+                worklist.push(tail_succ);
+            }
+        }
+    }
+    while let Some(bb) = worklist.pop() {
+        for &succ in &succs[bb] {
+            if !in_tail[succ] {
+                in_tail[succ] = true;
+                worklist.push(succ);
+            }
+        }
+    }
+
+    for bb in 0..num_bbs {
+        if bb_has_unwound[bb] && in_tail[bb] {
+            return None;
+        }
+        if bb_has_resume[bb] && !in_tail[bb] {
+            return None;
+        }
+        if in_normal[bb]
+            && in_tail[bb]
+            && (bb_has_non_trap_call[bb]
+                || bb_has_resume[bb]
+                || bb_has_return[bb]
+                || bb_has_unwound[bb])
+        {
             return None;
         }
     }
@@ -760,17 +970,20 @@ fn classify_items(
         if !paired.insert(c_idx)
             || !same_stance(plan.mark(c_idx).stance, plan.mark(u_idx).stance)
             || bases.at(c_idx) != bases.at(u_idx)
+            || in_tail[item_bb[c_idx]]
         {
-            return None;
-        }
-        if reaches_resume[item_bb[c_idx]] && !reaches_normal[item_bb[c_idx]] {
             return None;
         }
         let tag = next_tag;
         next_tag += 1;
         plans[c_idx] = ItemPlan::CheckedCall(tag);
         plans[u_idx] = ItemPlan::UnwoundCall(tag);
-        actions.push((tag, ACTION_CLEANUP));
+        let action = if is_catch_wrapper {
+            ACTION_CATCH_WRAPPER
+        } else {
+            ACTION_CLEANUP
+        };
+        actions.push((tag, action));
     }
 
     for idx in 0..n {
@@ -780,7 +993,8 @@ fn classify_items(
         let (Item::Call { callee } | Item::CallVia { callee }) = items[idx] else {
             continue;
         };
-        match known_of_callee(graph, callee) {
+        let kc = known_of_callee(graph, callee);
+        match kc {
             Some(Known::Resume) => {
                 let tag = next_tag;
                 next_tag += 1;
@@ -791,14 +1005,19 @@ fn classify_items(
             _ if is_trap_callee(graph, callee) => {
                 plans[idx] = ItemPlan::IgnoreTrap;
             }
-            _ if reaches_resume[item_bb[idx]] && !reaches_normal[item_bb[idx]] => {
+            _ if in_tail[item_bb[idx]] => {
                 plans[idx] = ItemPlan::TailBarrier;
             }
             _ if is_unwinding_callee(graph, callee) => {
                 let tag = next_tag;
                 next_tag += 1;
                 plans[idx] = ItemPlan::PassCall(tag);
-                actions.push((tag, ACTION_PASS_THROUGH));
+                let action = if is_catch_wrapper {
+                    ACTION_CATCH_WRAPPER
+                } else {
+                    pass_action
+                };
+                actions.push((tag, action));
             }
             _ => {}
         }
@@ -825,6 +1044,8 @@ pub fn emit_unwinding(
     tables: &mut Tables,
     emit_sites: bool,
     has_unwound: bool,
+    pass_action: u8,
+    is_catch_wrapper: bool,
 ) -> Result<(object::Code, Vec<LocalSite>), Declined> {
     let (outcome, frame_top, frame_lowered) = x64_layout::lay_out_unwinding(
         function,
@@ -881,7 +1102,8 @@ pub fn emit_unwinding(
 
     let states = verify_saves(items, labels, &bases).ok_or(Declined::Scan)?;
     let (item_plans, actions) =
-        classify_items(graph, items, &plan, &bases, has_unwound).ok_or(Declined::Scan)?;
+        classify_items(graph, items, &plan, &bases, has_unwound, pass_action, is_catch_wrapper)
+            .ok_or(Declined::Scan)?;
 
     let mut call_lines: HashMap<u32, usize> = HashMap::new();
     let mut pad_lines: HashMap<u32, usize> = HashMap::new();

@@ -68,6 +68,7 @@ impl FunctionPlan {
 #[derive(Drop)]
 pub struct UnwindFacts {
     passes: HashSet<ItemId>,
+    unwind_crate_fns: HashSet<ItemId>,
     as_rust: HashMap<ItemId, Role>,
     reads_as_rust: bool,
     calls: HashMap<ItemId, usize>,
@@ -93,6 +94,7 @@ impl UnwindFacts {
     pub fn new(as_rust: bool) -> Self {
         UnwindFacts {
             passes: HashSet::new(),
+            unwind_crate_fns: HashSet::new(),
             as_rust: HashMap::new(),
             reads_as_rust: as_rust,
             calls: HashMap::new(),
@@ -125,12 +127,15 @@ impl UnwindFacts {
         match words.as_slice() {
             ["mode", _] => Ok(()),
             ["passes", id] => {
-                self.passes.insert(parse_id(id, line)?);
+                let item = parse_id(id, line)?;
+                self.passes.insert(item);
+                self.unwind_crate_fns.insert(item);
                 Ok(())
             }
             ["barrier", id, reason] => {
+                let creator = parse_id(id, line)?;
+                self.unwind_crate_fns.insert(creator);
                 if as_rust && is_rust_passing_reason(reason) {
-                    let creator = parse_id(id, line)?;
                     self.as_rust.insert(creator, Role::Leaves);
                     if *reason == CHECKED_COROUTINE {
                         let future = creator.child("future");
@@ -144,10 +149,15 @@ impl UnwindFacts {
                 }
                 Ok(())
             }
+            ["barrier", id, ..] => {
+                self.unwind_crate_fns.insert(parse_id(id, line)?);
+                Ok(())
+            }
             ["barrier", ..] => Ok(()),
             ["calls", id, count] => {
-                self.calls
-                    .insert(parse_id(id, line)?, parse_usize(count, line)?);
+                let item = parse_id(id, line)?;
+                self.unwind_crate_fns.insert(item);
+                self.calls.insert(item, parse_usize(count, line)?);
                 Ok(())
             }
             ["site", id, index] => {
@@ -210,6 +220,9 @@ impl UnwindFacts {
         self.reads_as_rust |= other.reads_as_rust;
         for &id in &other.passes {
             self.passes.insert(id);
+        }
+        for &id in &other.unwind_crate_fns {
+            self.unwind_crate_fns.insert(id);
         }
         for (&id, &role) in &other.as_rust {
             self.as_rust.insert(id, role);
@@ -293,8 +306,14 @@ impl UnwindFacts {
         })
     }
 
+    #[never_panics]
+    pub fn is_in_unwind_crate(&self, id: ItemId) -> bool {
+        self.unwind_crate_fns.contains(&id)
+    }
+
     pub fn needs_mir_preserved(&self, id: ItemId) -> bool {
         Known::of(id) == Some(Known::Attempt)
+            || crate::known::is_catch_wrapper(id)
             || self.calls.contains_key(&id)
             || self.sites.contains_key(&id)
             || matches!(self.as_rust.get(&id), Some(Role::LeavesPoll { .. }))

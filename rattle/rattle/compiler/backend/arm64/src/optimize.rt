@@ -203,25 +203,52 @@ fn recur_crates_unwinding(units: &[Unit], no_inline_into: &HashSet<ItemId>) -> V
 }
 
 #[partial]
-fn collect_unwind_roots(units: &[Unit], entry_roots: &[ItemId], in_tail: Option<ItemId>) -> Vec<ItemId> {
-    let mut existing = HashSet::new();
+fn collect_unwind_roots(units: &[Unit], entry_roots: &[ItemId], facts: &UnwindFacts) -> Vec<ItemId> {
+    let mut existing_fns = HashSet::new();
+    let mut existing_decls = HashSet::new();
     for unit in units {
         for f in unit.functions() {
-            existing.insert(f.id());
+            existing_fns.insert(f.id());
+        }
+        for d in unit.declarations() {
+            existing_decls.insert(d.id());
         }
     }
     let mut roots = clone_ids(entry_roots);
     for candidate in [unwind::STD_PANIC_FROM_CORE_ID(), unwind::TELL_ID()] {
-        if existing.contains(&candidate) {
+        if existing_fns.contains(&candidate) {
             roots.push(candidate);
+        }
+    }
+    for decl_id in [facts.in_tail(), facts.by_copy(), facts.for_array()] {
+        if let Some(id) = decl_id {
+            if existing_decls.contains(&id) {
+                roots.push(id);
+            }
+        }
+    }
+    for &type_id in facts.drops().keys() {
+        if existing_decls.contains(&type_id) {
+            roots.push(type_id);
+        }
+    }
+    for (&type_id, &(impl_id, _)) in facts.droppers() {
+        if existing_decls.contains(&type_id) {
+            roots.push(type_id);
+        }
+        if existing_decls.contains(&impl_id) {
+            roots.push(impl_id);
         }
     }
     for unit in units {
         for d in unit.declarations() {
             if let Declaration::Impl(it) = d.item().get() {
-                if Some(d.id()) == in_tail || it.methods.len() == 1 {
+                if Some(d.id()) == facts.in_tail() || it.methods.len() == 1 {
+                    if existing_decls.contains(&d.id()) {
+                        roots.push(d.id());
+                    }
                     if let Some(m) = it.methods.clone().next() {
-                        if existing.contains(&m.function) {
+                        if existing_fns.contains(&m.function) {
                             roots.push(m.function);
                         }
                     }
@@ -259,7 +286,7 @@ pub fn optimize_program_unwinding(
     crate_unwinds: &[bool],
 ) -> Option<(Vec<Unit>, HashMap<u64, OriginInfo>)> {
     let pool = Pool::new(1);
-    let extra_roots = collect_unwind_roots(crates, entry_roots, facts.in_tail());
+    let extra_roots = collect_unwind_roots(crates, entry_roots, facts);
     let pruned = match pruning::prune_from(crates, main_id, clone_ids(&extra_roots), &pool) {
         Ok(kept) => kept,
         Err(_) => return None,
@@ -351,12 +378,13 @@ pub fn optimize_program_unwinding(
             &pool,
         );
         for (copy_id, origin_id, args) in run.origins() {
+            let origin_unwinds = unwinds || facts.is_in_unwind_crate(*origin_id);
             fn_origins.insert(
                 copy_id.to_bits(),
                 OriginInfo {
                     origin_id: *origin_id,
                     concrete_args: Some(args.clone()),
-                    caller_is_unwind: unwinds,
+                    caller_is_unwind: origin_unwinds,
                 },
             );
             if all_no_inline.contains(origin_id) {
@@ -372,7 +400,7 @@ pub fn optimize_program_unwinding(
     };
     let recurred = recur_crates_unwinding(&applied, &all_no_inline);
     let folded = static_loads::fold_loads(&recurred, &pool);
-    let final_roots = collect_unwind_roots(&folded, entry_roots, facts.in_tail());
+    let final_roots = collect_unwind_roots(&folded, entry_roots, facts);
     let kept = match pruning::prune_from(&folded, main_id, final_roots, &pool) {
         Ok(k) => k,
         Err(_) => folded,

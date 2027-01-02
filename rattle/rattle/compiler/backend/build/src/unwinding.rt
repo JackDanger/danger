@@ -23,8 +23,9 @@ use static_loads::{fold_loads, fold_loads_beside};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use unwind::{
-    ConcreteType, FunctionPlan, Known, LocalSite, ObjectUnwindMeta, Role, UnwindFacts,
-    function_has_unwound, meta_definition, strip_unwound_checks, type_drop_facts, unwind_rt_name,
+    ACTION_BARRIER_ALLOW_CATCH, ACTION_PASS_THROUGH, ConcreteType, FunctionPlan, Known, LocalSite,
+    ObjectUnwindMeta, Role, UnwindFacts, function_has_unwound, meta_definition,
+    strip_unwound_checks, type_drop_facts, unwind_rt_name,
 };
 use x64_backend::{Signature, Signatures};
 
@@ -44,11 +45,12 @@ pub fn prepare_bodies_for_unwind(
             let has_u = function_has_unwound(&func);
             let preserve = facts.needs_mir_preserved(id);
             let is_known = UnwindFacts::is_known_or_in_tail(id, in_tail_drop);
+            let is_wrapper = unwind::is_catch_wrapper(id);
             let is_bar = !crate_unwinds || facts.is_barrier(id);
-            if has_u || preserve || is_known {
+            if !crate_unwinds || has_u || preserve || is_known || is_wrapper {
                 no_inline_into.insert(id);
             }
-            let force_never = is_known || is_bar || preserve || has_u;
+            let force_never = is_known || is_wrapper || is_bar || preserve || has_u;
             let hint = if force_never {
                 Hint::NEVER
             } else {
@@ -67,11 +69,12 @@ pub fn prepare_bodies_for_unwind(
             let has_u = function_has_unwound(&func);
             let preserve = facts.needs_mir_preserved(id);
             let is_known = UnwindFacts::is_known_or_in_tail(id, in_tail_drop);
+            let is_wrapper = unwind::is_catch_wrapper(id);
             let is_bar = !crate_unwinds || facts.is_barrier(id);
-            if has_u || preserve || is_known {
+            if !crate_unwinds || has_u || preserve || is_known || is_wrapper {
                 no_inline_into.insert(id);
             }
-            let force_never = is_known || is_bar || preserve || has_u;
+            let force_never = is_known || is_wrapper || is_bar || preserve || has_u;
             let hint = if force_never {
                 Hint::NEVER
             } else {
@@ -233,12 +236,13 @@ pub fn build_unwinding(
                 pool,
             );
             for (copy_id, origin_id, args) in run.origins() {
+                let origin_unwinds = unwinds || facts.is_in_unwind_crate(*origin_id);
                 fn_origins.insert(
                     copy_id.to_bits(),
                     OriginInfo {
                         origin_id: *origin_id,
                         concrete_args: Some(args.clone()),
-                        caller_is_unwind: unwinds,
+                        caller_is_unwind: origin_unwinds,
                     },
                 );
                 if all_no_inline.contains(origin_id) {
@@ -395,7 +399,7 @@ pub fn compile_crate_unwinding(
             let caller_is_unwind = if ci == 0 {
                 own_unwinds
             } else {
-                !facts.is_barrier(func.id)
+                facts.is_in_unwind_crate(func.id)
             };
             fn_origins.insert(
                 func.id.to_bits(),
@@ -425,12 +429,13 @@ pub fn compile_crate_unwinding(
         pool,
     );
     for (copy_id, origin_id, args) in run.origins() {
+        let origin_unwinds = own_unwinds || facts.is_in_unwind_crate(*origin_id);
         fn_origins.insert(
             copy_id.to_bits(),
             OriginInfo {
                 origin_id: *origin_id,
                 concrete_args: Some(args.clone()),
-                caller_is_unwind: own_unwinds,
+                caller_is_unwind: origin_unwinds,
             },
         );
         if all_no_inline.contains(origin_id) {
@@ -536,13 +541,14 @@ pub fn compile_crate_unwinding(
         .filter(|e| own_decl_ids.contains(&e.type_id))
         .collect();
     let drop_impl_methods = drop_impl_methods_bodies(own);
-    if own_unwinds || !type_drops.is_empty() || !drop_impl_methods.is_empty() {
+    let keep_unwind = own_unwinds || !sites.is_empty();
+    if keep_unwind || !type_drops.is_empty() || !drop_impl_methods.is_empty() {
         let meta = ObjectUnwindMeta {
-            sites: if own_unwinds { sites } else { Vec::new() },
+            sites: if keep_unwind { sites } else { Vec::new() },
             type_drops,
-            in_tail: if own_unwinds { facts.in_tail() } else { None },
-            drop_for_copy: if own_unwinds { facts.by_copy() } else { None },
-            drop_for_array: if own_unwinds { facts.for_array() } else { None },
+            in_tail: if keep_unwind { facts.in_tail() } else { None },
+            drop_for_copy: if keep_unwind { facts.by_copy() } else { None },
+            drop_for_array: if keep_unwind { facts.for_array() } else { None },
             drop_impl_methods,
         };
         let payload = unwind::encode_meta(&meta);
@@ -658,6 +664,9 @@ fn compile_one_unwinding(
             &Signatures::new(),
             FunctionPlan::Barrier,
             in_tail_drop == Some(id),
+            false,
+            false,
+            false,
             &mut scratch,
             &mut out,
         )
@@ -670,6 +679,8 @@ fn compile_one_unwinding(
         Some(info) => (info.origin_id, info.concrete_args.as_deref(), info.caller_is_unwind),
         None => (id, None, default_unwinds),
     };
+    let is_catch_wrapper = unwind::is_catch_wrapper(origin_id);
+    let is_catch_entry = unwind::is_catch_entry(origin_id);
     let plan = facts.plan_for_origin(origin_id, &func, caller_is_unwind, concrete_args);
     let mut items = UnitItems {
         declarations: decl_store,
@@ -719,25 +730,43 @@ fn compile_one_unwinding(
                 Some(sp) => sp.get(),
                 None => packed.get(),
             };
+            let emit_barrier_sites = caller_is_unwind;
+            let pass_action = if emit_barrier_sites {
+                ACTION_BARRIER_ALLOW_CATCH
+            } else {
+                ACTION_PASS_THROUGH
+            };
             if let Some(w) = worker {
-                if let Ok((compiled, _)) =
-                    w.compile_unwinding(id, &target_fn, &layouts, &signatures, false, false)
-                {
-                    let _ = define_compiled_unwinding(
+                if let Ok((compiled, mut fn_sites)) = w.compile_unwinding(
+                    id,
+                    &target_fn,
+                    &layouts,
+                    &signatures,
+                    emit_barrier_sites,
+                    false,
+                    pass_action,
+                    is_catch_wrapper,
+                    is_catch_entry,
+                ) {
+                    if let Some(ts) = define_compiled_unwinding(
                         &declared,
                         id,
                         &target_fn,
                         &layouts,
                         compiled,
-                        false,
+                        emit_barrier_sites && is_catch_entry,
+                        is_catch_entry,
                         &mut scratch,
                         &mut out,
                     )
-                    .map_err(|r| BuildError::refused(name, r))?;
-                    return Ok((out, Vec::new()));
+                    .map_err(|r| BuildError::refused(name, r))?
+                    {
+                        fn_sites.push(ts);
+                    }
+                    return Ok((out, fn_sites));
                 }
             }
-            let _ = define_function_unwinding_with_plan(
+            let fn_sites = define_function_unwinding_with_plan(
                 &declared,
                 id,
                 &target_fn,
@@ -745,18 +774,29 @@ fn compile_one_unwinding(
                 &signatures,
                 FunctionPlan::Barrier,
                 false,
+                caller_is_unwind,
+                is_catch_wrapper,
+                is_catch_entry,
                 &mut scratch,
                 &mut out,
             )
             .map_err(|r| BuildError::refused(name, r))?;
-            Ok((out, Vec::new()))
+            Ok((out, fn_sites))
         }
         FunctionPlan::PassAll | FunctionPlan::AsRust(Role::Leaves) => {
             let has_u = function_has_unwound(&func);
             if let Some(w) = worker {
-                if let Ok((compiled, mut fn_sites)) =
-                    w.compile_unwinding(id, &func, &layouts, &signatures, true, has_u)
-                {
+                if let Ok((compiled, mut fn_sites)) = w.compile_unwinding(
+                    id,
+                    &func,
+                    &layouts,
+                    &signatures,
+                    true,
+                    has_u,
+                    ACTION_PASS_THROUGH,
+                    is_catch_wrapper,
+                    is_catch_entry,
+                ) {
                     if let Some(ts) = define_compiled_unwinding(
                         &declared,
                         id,
@@ -764,6 +804,7 @@ fn compile_one_unwinding(
                         &layouts,
                         compiled,
                         true,
+                        is_catch_entry,
                         &mut scratch,
                         &mut out,
                     )
@@ -782,6 +823,9 @@ fn compile_one_unwinding(
                 &signatures,
                 plan,
                 false,
+                caller_is_unwind,
+                is_catch_wrapper,
+                is_catch_entry,
                 &mut scratch,
                 &mut out,
             )
@@ -797,6 +841,9 @@ fn compile_one_unwinding(
                 &signatures,
                 plan,
                 false,
+                caller_is_unwind,
+                is_catch_wrapper,
+                is_catch_entry,
                 &mut scratch,
                 &mut out,
             )

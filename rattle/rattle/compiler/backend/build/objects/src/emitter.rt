@@ -26,7 +26,10 @@ use specializer::{Instance, Library, Origins, Policy, Reason, Session, Written, 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tables::Slots;
-use unwind::{ConcreteType, FunctionPlan, LocalSite, Role, UnwindFacts};
+use unwind::{
+    ACTION_BARRIER_ALLOW_CATCH, ACTION_PASS_THROUGH, ConcreteType, FunctionPlan, LocalSite, Role,
+    UnwindFacts,
+};
 use x64_backend::{Compiled, Refusal, Signature, Signatures};
 
 #[derive(Clone, Copy)]
@@ -74,6 +77,14 @@ impl Needs {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct UnwindFlags {
+    pub emit_sites: bool,
+    pub caller_is_unwind: bool,
+    pub is_catch_wrapper: bool,
+    pub is_catch_entry: bool,
+}
+
 /// How far an item is once the flat backend has seen it.
 #[derive(Drop)]
 pub enum Draft<'a> {
@@ -84,8 +95,8 @@ pub enum Draft<'a> {
     Declined(PackedFunction, Needs),
     UnwindStub(Code, Option<PackedFunction>),
     PrivateUnwind(Code, Vec<LocalSite>),
-    CompiledUnwind(Code, PackedFunction, u32, Vec<LocalSite>),
-    DeclinedUnwind(PackedFunction, Needs, FunctionPlan, bool),
+    CompiledUnwind(Code, PackedFunction, u32, Vec<LocalSite>, bool),
+    DeclinedUnwind(PackedFunction, Needs, FunctionPlan, UnwindFlags),
 }
 
 /// The item that is being compiled.
@@ -116,6 +127,7 @@ pub fn complete_unwinding<'a>(
             &bare.header,
             code,
             bare.emit_thunk_site,
+            bare.is_catch_entry,
         )?;
         completed.push((*position, definitions, thunk_site));
     }
@@ -253,9 +265,13 @@ impl<'a> Emitter<'a> {
                 emitted.is_declared = is_declared;
                 return Ok(emitted);
             }
-            let caller_is_unwind = ctx.crate_unwinds
-                && !ctx.is_abort_fn(origin_id)
-                && !origin.buyer.is_some_and(|b| ctx.is_abort_fn(b.id));
+            let caller_is_unwind = if self.library.own_function(origin_id).is_some() {
+                ctx.crate_unwinds && !ctx.is_abort_fn(origin_id)
+            } else {
+                ctx.facts.is_in_unwind_crate(origin_id)
+            };
+            let is_catch_wrapper = unwind::is_catch_wrapper(origin_id);
+            let is_catch_entry = unwind::is_catch_entry(origin_id);
             let (plan, has_u) = plan_for_library_origin(
                 self.library,
                 origin_id,
@@ -264,12 +280,14 @@ impl<'a> Emitter<'a> {
                 concrete_args.as_deref(),
             );
             let is_bar = matches!(plan, FunctionPlan::Barrier);
-            let block_inline = matches!(
-                plan,
-                FunctionPlan::Catch
-                    | FunctionPlan::Sites { .. }
-                    | FunctionPlan::AsRust(Role::LeavesPoll { .. })
-            ) || has_u;
+            let block_inline = is_bar
+                || matches!(
+                    plan,
+                    FunctionPlan::Catch
+                        | FunctionPlan::Sites { .. }
+                        | FunctionPlan::AsRust(Role::LeavesPoll { .. })
+                )
+                || has_u;
             let saved = if block_inline {
                 let s = session.save_inline_limits();
                 session.set_inline_limits((0, 0, 0));
@@ -283,9 +301,16 @@ impl<'a> Emitter<'a> {
                 session.write()
             };
             let draft = match made {
-                Ok(mut written) => {
-                    self.draft_unwinding(&subject, &mut written, plan, has_u, is_bar)
-                }
+                Ok(mut written) => self.draft_unwinding(
+                    &subject,
+                    &mut written,
+                    plan,
+                    has_u,
+                    is_bar,
+                    caller_is_unwind,
+                    is_catch_wrapper,
+                    is_catch_entry,
+                ),
                 Err(idle) => match idle.reason() {
                     Reason::Declined => {
                         return Err(BuildError::Refused(
@@ -359,6 +384,9 @@ impl<'a> Emitter<'a> {
         plan: FunctionPlan,
         has_unwound: bool,
         is_barrier: bool,
+        caller_is_unwind: bool,
+        is_catch_wrapper: bool,
+        is_catch_entry: bool,
     ) -> Draft<'a> {
         if is_barrier {
             if has_unwound {
@@ -368,19 +396,60 @@ impl<'a> Emitter<'a> {
                     shared_code: written.calls_shared(),
                     table: false,
                 };
-                return Draft::DeclinedUnwind(stripped, needs, FunctionPlan::Barrier, false);
+                return Draft::DeclinedUnwind(
+                    stripped,
+                    needs,
+                    FunctionPlan::Barrier,
+                    UnwindFlags {
+                        emit_sites: caller_is_unwind,
+                        caller_is_unwind,
+                        is_catch_wrapper,
+                        is_catch_entry,
+                    },
+                );
             }
-            let Some((code, _)) = self
-                .flat
-                .compile_code_unwinding(subject.id, written, false, false)
-            else {
+            let pass_action = if caller_is_unwind {
+                ACTION_BARRIER_ALLOW_CATCH
+            } else {
+                ACTION_PASS_THROUGH
+            };
+            let Some((code, sites)) = self.flat.compile_code_unwinding(
+                subject.id,
+                written,
+                caller_is_unwind,
+                false,
+                pass_action,
+                is_catch_wrapper,
+            ) else {
                 let function = written.pack();
                 let needs = Needs {
                     shared_code: written.calls_shared(),
                     table: self.flat.needs_table(),
                 };
-                return Draft::DeclinedUnwind(function, needs, FunctionPlan::Barrier, false);
+                return Draft::DeclinedUnwind(
+                    function,
+                    needs,
+                    FunctionPlan::Barrier,
+                    UnwindFlags {
+                        emit_sites: caller_is_unwind,
+                        caller_is_unwind,
+                        is_catch_wrapper,
+                        is_catch_entry,
+                    },
+                );
             };
+            if caller_is_unwind {
+                if subject.is_private {
+                    return Draft::PrivateUnwind(code, sites);
+                }
+                return Draft::CompiledUnwind(
+                    code,
+                    written.header(),
+                    written.code().parameter_count,
+                    sites,
+                    is_catch_entry,
+                );
+            }
             if subject.is_private {
                 return Draft::Private(code);
             }
@@ -397,23 +466,53 @@ impl<'a> Emitter<'a> {
                 shared_code: written.calls_shared(),
                 table: false,
             };
-            return Draft::DeclinedUnwind(function, needs, plan, true);
+            return Draft::DeclinedUnwind(
+                function,
+                needs,
+                plan,
+                UnwindFlags {
+                    emit_sites: true,
+                    caller_is_unwind,
+                    is_catch_wrapper,
+                    is_catch_entry,
+                },
+            );
         }
-        let Some((code, sites)) =
-            self.flat
-                .compile_code_unwinding(subject.id, written, true, has_unwound)
-        else {
+        let Some((code, sites)) = self.flat.compile_code_unwinding(
+            subject.id,
+            written,
+            true,
+            has_unwound,
+            ACTION_PASS_THROUGH,
+            is_catch_wrapper,
+        ) else {
             let function = written.pack();
             let needs = Needs {
                 shared_code: written.calls_shared(),
                 table: self.flat.needs_table(),
             };
-            return Draft::DeclinedUnwind(function, needs, plan, true);
+            return Draft::DeclinedUnwind(
+                function,
+                needs,
+                plan,
+                UnwindFlags {
+                    emit_sites: true,
+                    caller_is_unwind,
+                    is_catch_wrapper,
+                    is_catch_entry,
+                },
+            );
         };
         if subject.is_private {
             return Draft::PrivateUnwind(code, sites);
         }
-        Draft::CompiledUnwind(code, written.header(), written.code().parameter_count, sites)
+        Draft::CompiledUnwind(
+            code,
+            written.header(),
+            written.code().parameter_count,
+            sites,
+            is_catch_entry,
+        )
     }
 
     pub fn draft(&mut self, subject: &Subject, written: &mut Written<'_, '_>) -> Draft<'a> {
@@ -441,7 +540,7 @@ impl<'a> Emitter<'a> {
                 Ok(Emitted::new(subject.id, vec![own], true))
             }
             Draft::Compiled(code, header, parameters) => {
-                self.emit_code(subject, code, header, parameters, Vec::new(), false)
+                self.emit_code(subject, code, header, parameters, Vec::new(), false, false)
             }
             Draft::Declined(function, needs) => {
                 if needs.shared_code {
@@ -464,6 +563,7 @@ impl<'a> Emitter<'a> {
                         &header,
                         code,
                         emit_thunk_site,
+                        false,
                     )?;
                     Ok(Emitted::new(subject.id, defs, true)
                         .with_sites(thunk_site.into_iter().collect()))
@@ -476,14 +576,14 @@ impl<'a> Emitter<'a> {
                 let own = Definition::new(subject.declared.clone(), Contents::Code(code));
                 Ok(Emitted::new(subject.id, vec![own], true).with_sites(sites))
             }
-            Draft::CompiledUnwind(code, header, parameters, sites) => {
-                self.emit_code(subject, code, header, parameters, sites, true)
+            Draft::CompiledUnwind(code, header, parameters, sites, is_catch_entry) => {
+                self.emit_code(subject, code, header, parameters, sites, true, is_catch_entry)
             }
-            Draft::DeclinedUnwind(function, needs, plan, emit_sites) => {
+            Draft::DeclinedUnwind(function, needs, plan, flags) => {
                 if needs.shared_code {
                     self.note_shared(subject, &function.get());
                 }
-                self.function_unwinding(subject, &function, needs, plan, emit_sites)
+                self.function_unwinding(subject, &function, needs, plan, flags)
             }
         }
     }
@@ -538,11 +638,18 @@ impl<'a> Emitter<'a> {
         parameters: u32,
         mut sites: Vec<LocalSite>,
         emit_thunk_site: bool,
+        is_catch_entry: bool,
     ) -> Result<Emitted, BuildError> {
         let (id, declared) = (subject.id, &subject.declared);
         if matches!(self.scope, Scope::Crate) || parameters > PARAMETERS_OF_A_SAFE_THUNK {
-            let (definitions, thunk_site) =
-                self.with_entries_unwinding(id, declared, &header, code, emit_thunk_site)?;
+            let (definitions, thunk_site) = self.with_entries_unwinding(
+                id,
+                declared,
+                &header,
+                code,
+                emit_thunk_site,
+                is_catch_entry,
+            )?;
             if let Some(site) = thunk_site {
                 sites.push(site);
             }
@@ -556,6 +663,7 @@ impl<'a> Emitter<'a> {
             header,
             code,
             emit_thunk_site,
+            is_catch_entry,
         })
         .with_sites(sites))
     }
@@ -567,7 +675,7 @@ impl<'a> Emitter<'a> {
         header: &PackedFunction,
         code: Code,
     ) -> Result<Vec<Definition>, BuildError> {
-        let (defs, _) = self.with_entries_unwinding(id, declared, header, code, false)?;
+        let (defs, _) = self.with_entries_unwinding(id, declared, header, code, false, false)?;
         Ok(defs)
     }
 
@@ -578,6 +686,7 @@ impl<'a> Emitter<'a> {
         header: &PackedFunction,
         code: Code,
         emit_thunk_site: bool,
+        is_catch_entry: bool,
     ) -> Result<(Vec<Definition>, Option<LocalSite>), BuildError> {
         let function = header.get();
         self.load(&function.generics, declared.name())?;
@@ -595,6 +704,7 @@ impl<'a> Emitter<'a> {
                 &self.layouts,
                 whole,
                 true,
+                is_catch_entry,
                 &mut self.scratch,
                 &mut definitions,
             )
@@ -621,7 +731,7 @@ impl<'a> Emitter<'a> {
         packed: &PackedFunction,
         needs: Needs,
         plan: FunctionPlan,
-        emit_sites: bool,
+        flags: UnwindFlags,
     ) -> Result<Emitted, BuildError> {
         let (function, name) = (packed.get(), subject.declared.name());
         let callees = if needs.shared_code {
@@ -641,7 +751,7 @@ impl<'a> Emitter<'a> {
                 &by_id(&callees),
                 needs,
                 plan,
-                emit_sites,
+                flags,
                 &mut definitions,
             )
             .map_err(|refusal| BuildError::refused(name, refusal))?;
@@ -656,7 +766,7 @@ impl<'a> Emitter<'a> {
         signatures: &Signatures<'_>,
         needs: Needs,
         plan: FunctionPlan,
-        emit_sites: bool,
+        flags: UnwindFlags,
         out: &mut Vec<Definition>,
     ) -> Result<Vec<LocalSite>, Refusal> {
         let (id, declared, function) = (subject.id, &subject.declared, packed.get());
@@ -668,6 +778,14 @@ impl<'a> Emitter<'a> {
                 | FunctionPlan::AsRust(Role::LeavesPoll { .. })
         );
         let has_u = unwind::function_has_unwound(&function);
+        let pass_action = if matches!(plan, FunctionPlan::Barrier) && flags.caller_is_unwind {
+            ACTION_BARRIER_ALLOW_CATCH
+        } else {
+            ACTION_PASS_THROUGH
+        };
+        let emit_thunk_site = flags.emit_sites
+            && (!matches!(plan, FunctionPlan::Barrier)
+                || (flags.caller_is_unwind && flags.is_catch_entry));
         if is_offered && can_use_flat {
             if let Some((compiled, mut sites)) = self.flat.compile_unwinding(
                 id,
@@ -675,8 +793,10 @@ impl<'a> Emitter<'a> {
                 &self.layouts,
                 signatures,
                 needs.table,
-                emit_sites,
+                flags.emit_sites,
                 has_u,
+                pass_action,
+                flags.is_catch_wrapper,
             ) {
                 if subject.is_private {
                     define_private(declared, id, &function.generics, compiled, out)?;
@@ -688,7 +808,8 @@ impl<'a> Emitter<'a> {
                     &function,
                     &self.layouts,
                     compiled,
-                    emit_sites,
+                    emit_thunk_site,
+                    flags.is_catch_entry,
                     &mut self.scratch,
                     out,
                 )? {
@@ -708,6 +829,9 @@ impl<'a> Emitter<'a> {
             signatures,
             plan,
             is_in_tail,
+            flags.caller_is_unwind,
+            flags.is_catch_wrapper,
+            flags.is_catch_entry,
             &mut self.scratch,
             out,
         )

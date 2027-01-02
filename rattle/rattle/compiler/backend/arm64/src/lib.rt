@@ -653,7 +653,9 @@ fn emit_program_inner(
     };
 
     let mut func_names: HashMap<u64, String> = HashMap::new();
-    for unit in active_crates {
+    let mut static_unwinds: HashMap<u64, bool> = HashMap::new();
+    for (unit_idx, unit) in active_crates.iter().enumerate() {
+        let unit_unwinds = unwind_opt.is_some_and(|(_, cu)| cu.get(unit_idx).copied().unwrap_or(false));
         for f in unit.functions() {
             funcs.insert(f.id().to_bits(), f.item());
             func_names.insert(f.id().to_bits(), String::from(f.name().as_str()));
@@ -665,6 +667,7 @@ fn emit_program_inner(
             match &decl {
                 Declaration::Static(st) => {
                     statics.insert(d.id().to_bits(), d.item());
+                    static_unwinds.insert(d.id().to_bits(), unit_unwinds);
                     if let Some(crossing) = extract_crossing(d.id(), st) {
                         if matches!(crossing.role(), Role::Import | Role::ShimImport) {
                             let adapter = foreign::adapter_name(crossing.name().as_str());
@@ -828,6 +831,40 @@ fn emit_program_inner(
     // 2. Initialize layout engine, interner, and OS GOT import tables
     let mut types = Types::new(&item_map);
     let mut interner = Interner::new();
+    if unwind_opt.is_some() {
+        let mut catch_entries: HashSet<u64> = HashSet::new();
+        catch_entries.insert(ItemId::root("std").child("panic").child("catch_unwind").to_bits());
+        catch_entries.insert(ItemId::root("std").child("danger").child("may_panic").to_bits());
+        catch_entries.insert(
+            ItemId::root("core")
+                .child("panicking")
+                .child("unwind")
+                .child("attempt")
+                .to_bits(),
+        );
+        catch_entries.insert(
+            ItemId::root("core")
+                .child("panicking")
+                .child("unwind")
+                .child("attempt_into")
+                .to_bits(),
+        );
+        for (&bits, name) in &func_names {
+            if name.starts_with("std::lang::rust::thread::") || name.starts_with("std::thread::") {
+                catch_entries.insert(bits);
+            }
+        }
+        let mut copy_entries = Vec::new();
+        for (&copy_bits, info) in &fn_origins {
+            if catch_entries.contains(&info.origin_id.to_bits()) {
+                copy_entries.push(copy_bits);
+            }
+        }
+        for copy_bits in copy_entries {
+            catch_entries.insert(copy_bits);
+        }
+        interner.catch_entries = catch_entries;
+    }
 
     let mut imports: Vec<DylibImport> = Vec::new();
     let mut linux_imports: Vec<String> = Vec::new();
@@ -999,6 +1036,7 @@ fn emit_program_inner(
             let fn_facts = proof_facts.lookup(callee.id, fn_name);
             interner.opened_witness = false;
             let tables_before = interner.tables.len();
+            interner.propagate_abort = false;
             let buf = if let Some((facts, _)) = unwind_opt {
                 if let Some(stub) = unwind_rt::emit_known_or_in_tail_stub(
                     &mut types,
@@ -1013,10 +1051,11 @@ fn emit_program_inner(
                     stub
                 } else {
                     let origin = fn_origins.get(&callee.id.to_bits());
-                    let (origin_id, origin_args, caller_is_unwind) = match origin {
+                    let (origin_id, origin_args, origin_unwinds) = match origin {
                         Some(info) => (info.origin_id, info.concrete_args.as_deref(), info.caller_is_unwind),
                         None => (callee.id, None, true),
                     };
+                    let caller_is_unwind = !callee.abort_caller && origin_unwinds;
                     let mut owned_args = Vec::new();
                     let plan_args = match origin_args {
                         Some(args) => Some(args),
@@ -1028,7 +1067,8 @@ fn emit_program_inner(
                         }
                     };
                     let plan = facts.plan_for_origin(origin_id, &func, caller_is_unwind, plan_args);
-                    emit::compile_function_unwinding(
+                    interner.propagate_abort = !caller_is_unwind;
+                    let res = emit::compile_function_unwinding(
                         &mut types,
                         &func,
                         &callee.args,
@@ -1040,7 +1080,9 @@ fn emit_program_inner(
                         fn_facts,
                         if proof_facts.is_empty() { None } else { Some(&proof_facts) },
                         plan,
-                    ).map_err(|message| emit::in_function(message, fn_name))?
+                    );
+                    interner.propagate_abort = false;
+                    res.map_err(|message| emit::in_function(message, fn_name))?
                 }
             } else {
                 emit::compile_function(
@@ -1110,7 +1152,11 @@ fn emit_program_inner(
             };
             let decl = pd.get();
             if let Declaration::Static(st) = decl {
-                let enc = data::encode_static(&mut types, &st, &mut interner)?;
+                interner.propagate_abort =
+                    unwind_opt.is_some() && !static_unwinds.get(&key.id).copied().unwrap_or(true);
+                let enc_res = data::encode_static(&mut types, &st, &mut interner);
+                interner.propagate_abort = false;
+                let enc = enc_res?;
                 // Redirect `ExternFn` promoted constants (single descriptor relocation to a
                 // `Role::Entry` `extern "C" fn`) to the AAPCS64 C->Rattle trampoline in `.text`.
                 let mut redirected = false;
@@ -1440,6 +1486,7 @@ fn emit_program_inner(
                             .map(|s| s.as_str())
                             .unwrap_or("");
                         let fn_facts = proof_facts.lookup(callee.id, fn_name);
+                        interner.propagate_abort = false;
                         let buf = if let Some((facts, _)) = unwind_opt {
                             if let Some(stub) = unwind_rt::emit_known_or_in_tail_stub(
                                 &mut types,
@@ -1454,10 +1501,11 @@ fn emit_program_inner(
                                 stub
                             } else {
                                 let origin = fn_origins.get(&callee.id.to_bits());
-                                let (origin_id, origin_args, caller_is_unwind) = match origin {
+                                let (origin_id, origin_args, origin_unwinds) = match origin {
                                     Some(info) => (info.origin_id, info.concrete_args.as_deref(), info.caller_is_unwind),
                                     None => (callee.id, None, true),
                                 };
+                                let caller_is_unwind = !callee.abort_caller && origin_unwinds;
                                 let mut owned_args = Vec::new();
                                 let plan_args = match origin_args {
                                     Some(args) => Some(args),
@@ -1469,7 +1517,8 @@ fn emit_program_inner(
                                     }
                                 };
                                 let plan = facts.plan_for_origin(origin_id, &func, caller_is_unwind, plan_args);
-                                emit::compile_function_unwinding(
+                                interner.propagate_abort = !caller_is_unwind;
+                                let res = emit::compile_function_unwinding(
                                     &mut types,
                                     &func,
                                     &callee.args,
@@ -1481,7 +1530,9 @@ fn emit_program_inner(
                                     fn_facts,
                                     if proof_facts.is_empty() { None } else { Some(&proof_facts) },
                                     plan,
-                                ).map_err(|message| emit::in_function(message, fn_name))?
+                                );
+                                interner.propagate_abort = false;
+                                res.map_err(|message| emit::in_function(message, fn_name))?
                             }
                         } else {
                             emit::compile_function(
