@@ -204,4 +204,152 @@ mod big_tests {
         lia.reset_bounds();
         assert!(lia.bloated, "reset_bounds must not clear bloated when orig_rows is empty");
     }
+
+    #[test]
+    fn array_extensionality_and_is_int_are_sound_in_every_polarity() {
+        use super::solver::Session;
+        let arr_unsat = r#"
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(declare-const x Int)
+(assert (= (select a 0) 1))
+(assert (= (select b 0) 2))
+(assert (=> (not (= a b)) (= x 1)))
+(assert (= x 0))
+(check-sat)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(arr_unsat).unwrap()[0], "unsat");
+
+        let arr_eq_false_unsat = r#"
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(assert (= a ((as const (Array Int Int)) 0)))
+(assert (= b ((as const (Array Int Int)) 0)))
+(assert (= (= a b) false))
+(check-sat)
+"#;
+        let mut s2 = Session::new();
+        assert_eq!(s2.eval_script(arr_eq_false_unsat).unwrap()[0], "unsat");
+
+        let arr_sat = r#"
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(declare-const x Int)
+(assert (= (select a 0) 1))
+(assert (= (select b 0) 1))
+(assert (=> (not (= a b)) (= x 1)))
+(assert (= x 0))
+(check-sat)
+"#;
+        let mut s3 = Session::new();
+        assert_eq!(s3.eval_script(arr_sat).unwrap()[0], "sat");
+
+        let is_int_unsat = r#"
+(declare-const x Real)
+(assert (= x 1.0))
+(assert (not (is_int x)))
+(check-sat)
+"#;
+        let mut s4 = Session::new();
+        assert_eq!(s4.eval_script(is_int_unsat).unwrap()[0], "unsat");
+
+        let is_int_sat = r#"
+(declare-const x Real)
+(assert (= x 1.5))
+(assert (not (is_int x)))
+(check-sat)
+"#;
+        let mut s5 = Session::new();
+        assert_eq!(s5.eval_script(is_int_sat).unwrap()[0], "sat");
+    }
+
+    #[test]
+    fn named_array_def_stays_in_unsat_core() {
+        use super::solver::Session;
+        let script = r#"
+(set-option :produce-unsat-cores true)
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(assert (! (= a (store b 0 42)) :named def_a))
+(assert (! (= (select a 0) 99) :named read_a))
+(check-sat)
+(get-unsat-core)
+"#;
+        let mut s = Session::new();
+        let out = s.eval_script(script).unwrap();
+        assert_eq!(out[0], "unsat");
+        assert!(out[1].contains("def_a") && out[1].contains("read_a"), "core missing def_a or read_a: {}", out[1]);
+
+        let cond_script = r#"
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(assert (or (= a (store b 0 42)) (= a (store b 0 7))))
+(assert (not (= (select a 0) 42)))
+(assert (not (= (select a 0) 7)))
+(check-sat)
+"#;
+        let mut s2 = Session::new();
+        assert_eq!(s2.eval_script(cond_script).unwrap()[0], "unsat");
+    }
+
+    #[test]
+    fn nelson_oppen_shares_real_constants_in_uflra() {
+        use super::solver::Session;
+        let script = r#"
+(declare-fun f (Real) Int)
+(declare-const x Real)
+(assert (<= x 1.0))
+(assert (>= x 1.0))
+(assert (= (f 1.0) 10))
+(assert (= (f x) 20))
+(check-sat)
+"#;
+        let mut s = Session::new();
+        assert_eq!(s.eval_script(script).unwrap()[0], "unsat");
+    }
+
+    #[test]
+    fn cdcl_cache_reuses_base_without_leaking_delta_parted_axioms() {
+        use super::solver::Session;
+        let script = r#"
+(declare-fun f (Int) Int)
+(declare-const x Int)
+(assert (>= (ite (> x 0) x 1) 1))
+(push 1)
+(assert (= (f x) 10))
+(assert (= (+ (f x) 1) 11))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (= (f x) 10))
+(assert (= (+ (f x) 1) 5))
+(check-sat)
+(pop 1)
+"#;
+        let mut s = Session::new();
+        let out = s.eval_script(script).unwrap();
+        assert_eq!(out, vec!["sat", "unsat"], "{out:?}");
+    }
+
+    #[test]
+    fn bv_cegar_respects_tight_rlimit() {
+        use super::solver::Session;
+        let script = r#"
+(set-option :rlimit 20)
+(declare-const a (Array (_ BitVec 32) (_ BitVec 32)))
+(declare-const i (_ BitVec 32))
+(declare-const j (_ BitVec 32))
+(declare-const x (_ BitVec 32))
+(declare-const y (_ BitVec 32))
+(assert (= i j))
+(assert (not (= (select a i) (select a j))))
+(assert (= (bvudiv x y) #x00000003))
+(assert (bvugt y #x00000001))
+(check-sat)
+"#;
+        let mut s = Session::new();
+        let out = s.eval_script(script).unwrap();
+        assert_eq!(out[0], "unknown", "expected unknown under tight BV rlimit, got {out:?}");
+    }
 }

@@ -183,11 +183,14 @@ pub fn beside(source: &Path) -> PathBuf {
 
 impl Book {
     /// What every proof of the file says may happen.
-    pub fn granted(&self) -> Vec<super::eval::Kind> {
+    pub fn granted(&self, variants: &[String]) -> Vec<super::eval::Kind> {
         use super::eval::Kind::{Ghost, Overflow, Panic, Unread};
-        let all = |claim: &str| self.blocks.iter().filter(|b| b.open.is_none()).all(|b| b.given.iter().any(|g| g == claim));
-        // Code that the prover does not read can do nothing but these two. A proof up to the first of either says of
-        // an assertion in `aux` code only that the prover leaves it to the exploration.
+        let wanted = sorted(variants);
+        let closed: Vec<&Block> = self.blocks.iter().filter(|b| b.variants == wanted && b.open.is_none()).collect();
+        if closed.is_empty() {
+            return Vec::new();
+        }
+        let all = |claim: &str| closed.iter().all(|b| b.given.iter().any(|g| g == claim));
         let both: &[&str] = &["overflow", "panic"];
         let kinds: [(&[&str], _); 4] = [(&["overflow"], Overflow), (&["panic"], Panic), (both, Unread), (both, Ghost)];
         kinds.into_iter().filter(|(claims, _)| claims.iter().all(|c| all(c))).map(|(_, kind)| kind).collect()

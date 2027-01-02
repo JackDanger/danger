@@ -4853,3 +4853,118 @@ fn open_unless_rejects_empty_and_trailing_comma() {
     assert!(valid.problems.is_empty(), "unexpected error for valid `open unless`: {valid:?}");
     assert_eq!(valid.blocks[0].open, Some(vec!["N".to_owned(), "M".to_owned()]));
 }
+
+#[test]
+fn idle_process_cannot_certify_liveness_while_fair_process_is_enabled() {
+    if !live_z3() {
+        return;
+    }
+    let source = "shared x: u64 = 0;
+        shared done: bool = false;
+        proc spinner { loop { store x = 1; } }
+        proc clk idle { loop { store x = 2; } }
+        property bogus: !done leads_to done;";
+    let mut prog = model(source);
+    crate::moments::place(&mut prog, crate::moments::Lemmas::Seen);
+    let (found, _) = super::settle("test", std::path::Path::new(""), &prog, &[], Vec::new(), true, false);
+    assert!(
+        !found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "bogus")),
+        "idle process blocked by spinner must not prove bogus liveness: {found:?}"
+    );
+}
+
+#[test]
+fn promise_rejects_partial_set_predicates() {
+    if !live_z3() {
+        return;
+    }
+    let source = "aux s: BTreeSet<u64> = BTreeSet::new();
+        proc p {
+            aux { s.insert(1); }
+        }
+        property bogus: true leads_to !s.iter().any(|x| *x == 1);";
+    let mut prog = model(source);
+    crate::moments::place(&mut prog, crate::moments::Lemmas::Seen);
+    let (found, _) = super::settle("test", std::path::Path::new(""), &prog, &[], Vec::new(), true, false);
+    assert!(
+        !found.iter().any(|f| f.certificate.as_ref().is_some_and(|c| c.invariant == "bogus")),
+        "partial BTreeSet predicate must not falsely prove liveness: {found:?}"
+    );
+}
+
+#[test]
+fn mirrored_symbolic_receive_remains_able_and_dead_receive_helper_refused() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param N: usize = 2;
+        enum Msg { Ping, Pong }
+        shared done: [bool; N] = |_| false;
+        proc client[i in 0..N] mailbox<Msg> {
+            send to server: Msg::Ping;
+            receive {
+                Msg::Pong => { store done[i] = true; }
+                Msg::Ping => {}
+            }
+        }
+        proc server mailbox<Msg> {
+            loop {
+                receive {
+                    Msg::Ping from sender => { send to sender: Msg::Pong; }
+                    Msg::Pong => {}
+                }
+            }
+        }
+        property all_finish for i in 0..N: eventually done[i];";
+    let mut prog = model(source);
+    crate::moments::place(&mut prog, crate::moments::Lemmas::Seen);
+    let mut terms = super::term::Terms::default();
+    let setup = super::steps::Setup {
+        program: &prog,
+        selected: &[],
+        unlimited: false,
+        pinned: &[],
+        offsets: &[],
+        witnesses: false,
+        promise: None,
+        asked: &[],
+        facts: Vec::new(),
+        most: None,
+        ordered: false,
+    };
+    let sys = super::steps::build(&setup, &mut terms).unwrap_or_else(|e| panic!("{}", e.what));
+    assert!(
+        !sys.mirrored.is_empty(),
+        "expected mirrored transitions for symbolic client set"
+    );
+    let (found, _) = super::settle("test", std::path::Path::new(""), &prog, &[], Vec::new(), true, false);
+    assert!(
+        !found.iter().any(|f| f.severity == crate::formal::Severity::Error),
+        "unexpected error for symbolic receive liveness: {found:?}"
+    );
+}
+
+#[test]
+fn within_ticks_merges_bound_certificate_limits() {
+    if !live_z3() {
+        return;
+    }
+    let source = "param SLEEP: u64 = 2;
+        clock;
+        shared woke: bool = false;
+        proc sleeper {
+            label sleeping;
+            sleep for SLEEP;
+            store woke = true;
+        }
+        property wakes: sleeper.at(sleeping) leads_to woke within 2 ticks;";
+    let mut prog = model(source);
+    crate::moments::place(&mut prog, crate::moments::Lemmas::Seen);
+    let (found, _) = super::settle("test", std::path::Path::new(""), &prog, &[], Vec::new(), true, false);
+    if let Some(cert) = found.iter().find_map(|f| f.certificate.as_ref().filter(|c| c.invariant == "wakes")) {
+        assert!(
+            cert.params.iter().any(|(n, s)| n == "SLEEP" && matches!(s, super::ParamScope::Only(_))),
+            "WithinTicks certificate dropped SLEEP limit from bound: {cert:?}"
+        );
+    }
+}

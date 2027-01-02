@@ -89,7 +89,14 @@ impl Promise {
         let v = e.tokens(tokens, self.line)?;
         let holds = e.truth(v, self.line)?;
         let fails: Vec<T> = e.sites.iter().chain(&e.risks).map(|s| s.when).collect();
-        if e.drawn || fails.iter().any(|t| e.terms.as_bool(*t) != Some(false)) {
+        if e.drawn
+            || e.partial
+            || e.sought
+            || !e.facts.is_empty()
+            || !e.skolems.is_empty()
+            || e.terms.as_bool(e.assumed) != Some(true)
+            || fails.iter().any(|t| e.terms.as_bool(*t) != Some(false))
+        {
             return refuse(self.line, "a bound on steps between predicates whose evaluation may fail");
         }
         Ok(holds)
@@ -104,7 +111,14 @@ impl Promise {
         // due, and some helper lowers it, is all that the proof asks of it. Whatever else may fail has no value.
         let wraps = |s: &&super::eval::Site| s.kind == super::eval::Kind::Overflow;
         let fails: Vec<T> = e.sites.iter().chain(&e.risks).filter(|s| !wraps(s)).map(|s| s.when).collect();
-        if e.drawn || fails.iter().any(|t| e.terms.as_bool(*t) != Some(false)) {
+        if e.drawn
+            || e.partial
+            || e.sought
+            || !e.facts.is_empty()
+            || !e.skolems.is_empty()
+            || e.terms.as_bool(e.assumed) != Some(true)
+            || fails.iter().any(|t| e.terms.as_bool(*t) != Some(false))
+        {
             return refuse(line, "a measure whose evaluation may fail other than by wrapping");
         }
         match v {
@@ -155,7 +169,8 @@ fn counted(property: &Property) -> Option<(Promise, Tokens)> {
 /// The count is of the steps of `--fine`, whichever ones those claims were proved with. Those for which
 /// the search ran out of work come beside.
 pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outright: &[Outright]) -> (Vec<Finding>, super::saved::Open) {
-    let (mut out, open) = eventually(job, findings, facts, outright);
+    let outer_seeds = job.seeds;
+    let (mut out, mut open) = eventually(job, findings, facts, outright);
     let bounded = |p: &&Property| matches!(p.formula, Temporal::Within { .. } | Temporal::WithinTicks { .. });
     let (promises, uncounted): (Vec<_>, Vec<_>) = job.program.properties.iter().filter(bounded).map(|p| (p, counted(p))).partition(|(_, c)| c.is_some());
     let said = |out: &[Finding], p: &Property| out.iter().any(|f| f.subject.as_ref().is_some_and(|s| s.id == p.name) && f.certificate.is_none());
@@ -210,12 +225,52 @@ pub(super) fn settle(job: &Job<'_>, findings: &[Finding], facts: &[Fact], outrig
                     Temporal::WithinTicks { ticks, .. } => render(ticks),
                     _ => String::new(),
                 };
+                if let (Some(whole), Some(other)) = (out[k].certificate.as_mut(), bound.certificate) {
+                    whole.outlives_panics &= other.outlives_panics;
+                    if whole.arithmetic == Arithmetic::Wraps {
+                        whole.arithmetic = other.arithmetic;
+                    }
+                    for (name, scope) in other.params {
+                        if matches!(scope, super::super::ParamScope::Only(_)) {
+                            if let Some((_, existing)) = whole.params.iter_mut().find(|(n, _)| n == &name) {
+                                *existing = scope;
+                            } else {
+                                whole.params.push((name, scope));
+                            }
+                        }
+                    }
+                    for g in other.given {
+                        if !whole.given.contains(&g) {
+                            whole.given.push(g);
+                        }
+                    }
+                    for a in other.assumptions {
+                        if !whole.assumptions.contains(&a) {
+                            whole.assumptions.push(a);
+                        }
+                    }
+                    for b in other.bounds {
+                        if !whole.bounds.contains(&b) {
+                            whole.bounds.push(b);
+                        }
+                    }
+                    let held: Vec<String> = whole
+                        .params
+                        .iter()
+                        .filter(|(_, scope)| matches!(scope, super::super::ParamScope::Only(_)))
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    if !held.is_empty() && held.iter().any(|p| !outer_seeds.is_some_and(|s| s.held.contains(p))) {
+                        open.insert(property.name.clone(), held);
+                    }
+                }
                 let at_last = out[k].message.split_once(": ").map_or(String::new(), |(_, m)| m.to_owned());
                 let within = bound.message.split_once(": ").map_or(String::new(), |(_, m)| m.to_owned());
                 out[k].message = format!("`{}`: it comes at last, {at_last}; and within {ticks} ticks, {within}", property.name);
             }
             (Some(k), None) => {
                 drop(out.remove(k));
+                open.remove(&property.name);
                 out.extend(unbound());
             }
             _ => {}

@@ -467,6 +467,7 @@ pub struct System<'a> {
     pub daemons: Vec<bool>,
     /// The sets whose processes move at last if they stay able to.
     pub fair: Vec<bool>,
+    pub idle: Vec<bool>,
     pub params: Vec<(String, T, Option<u64>)>,
     /// The values of the params held at the model's.
     pub pinned: Vec<T>,
@@ -989,6 +990,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
     // An idle process is fair, as in the explorer: its steps carry that no fair process that is not
     // idle can step (`calm`), so it moves once the rest wait.
     let fair = program.procs.iter().map(|p| !p.unfair).collect();
+    let idle = program.procs.iter().map(|p| program.idle.contains(&p.name)).collect();
     let system = System {
         world,
         locations,
@@ -1005,6 +1007,7 @@ fn assemble<'a>(setup: &Setup<'a>, terms: &mut Terms, lists: Option<&[Lists]>, s
         graphs,
         daemons,
         fair,
+        idle,
         params,
         pinned,
         offsets,

@@ -150,6 +150,7 @@ enum CompiledAtom {
 
 struct CdclTCache {
     base_asserts: Vec<Term>,
+    user_sorts: HashMap<String, Sort>,
     sorts: HashMap<String, Sort>,
     sat: Sat,
     yes: Lit,
@@ -1725,14 +1726,15 @@ impl Session {
         // and guard delta assertions with a fresh activation literal `act` that is permanently
         // disabled (`[act ^ 1]`) after solving.
         if self.named_assertions.is_empty() && !self.scopes.is_empty() {
-            let base_n = self.scopes[0].assertions_len.min(asserts.len());
+            let base_n = self.base_asserts.min(asserts.len());
             let can_reuse = self.cdcl_cache.as_ref().is_some_and(|c| {
                 c.base_asserts.len() == base_n
                     && asserts.len() >= base_n
                     && c.base_asserts.iter().zip(asserts.iter()).all(|(a, b)| a == b)
-                    && c.sorts.iter().all(|(k, v)| sorts.get(k) == Some(v))
+                    && c.user_sorts.iter().all(|(k, v)| sorts.get(k).is_none_or(|s| s == v))
             });
             if !can_reuse && base_n > 0 {
+                let user_sorts = sorts.clone();
                 let mut base_sorts = sorts.clone();
                 let mut theory_counter = 0usize;
                 let mut theory_axioms: Vec<Term> = Vec::new();
@@ -1742,13 +1744,15 @@ impl Session {
                 let mut arr_defs: HashMap<String, Term> = HashMap::new();
                 collect_arr_defs(&asserts[..base_n], &base_sorts, &mut arr_defs);
                 let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
+                let mut ext_memo: std::collections::HashSet<(Term, Term)> = std::collections::HashSet::new();
                 let pre_base_raw: Vec<Term> = asserts[..base_n]
                     .iter()
                     .map(|a| {
-                        let a1 = lower_arrays_and_lia(a, &mut base_sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut theory_axioms);
+                        let a1 = lower_arrays_and_lia(a, &mut base_sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut ext_memo, Some(true), &mut theory_axioms);
                         lower_symbolic_strings(&a1, &mut base_sorts, &mut str_len_vars, &mut theory_axioms)
                     })
                     .collect();
+                collect_guarded_array_axioms(&pre_base_raw, &[], &base_sorts, &arr_defs, &mut theory_axioms);
                 let lin_defs = collect_linear_defs(&pre_base_raw, &base_sorts);
                 let pre_base: Vec<Term> = pre_base_raw
                     .iter()
@@ -1822,6 +1826,7 @@ impl Session {
                     intern_euf(&mut euf, &Term::Bool(false));
                     self.cdcl_cache = Some(CdclTCache {
                         base_asserts: asserts[..base_n].to_vec(),
+                        user_sorts,
                         sorts: base_sorts,
                         sat,
                         yes,
@@ -1848,8 +1853,11 @@ impl Session {
                 let mut sorted_names: Vec<&String> = sorts.keys().collect();
                 sorted_names.sort();
                 for name in sorted_names {
+                    let sort = &sorts[name];
+                    if !cache.user_sorts.contains_key(name) {
+                        cache.user_sorts.insert(name.clone(), sort.clone());
+                    }
                     if !cache.sorts.contains_key(name) {
-                        let sort = &sorts[name];
                         cache.sorts.insert(name.clone(), sort.clone());
                         if *sort == Sort::Bool && !cache.bool_vars.contains_key(name) {
                             let l = cache.sat.var();
@@ -1864,20 +1872,23 @@ impl Session {
                 let mut nia_prods: Vec<NonlinearProd> = Vec::new();
                 let mut nia_memo: FastMap<(Term, Term), String> = FastMap::default();
                 let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
+                let mut ext_memo: std::collections::HashSet<(Term, Term)> = std::collections::HashSet::new();
+                let mut delta_str_len_vars = cache.str_len_vars.clone();
                 let pre_delta_raw: Vec<Term> = asserts[cache.base_asserts.len()..]
                     .iter()
                     .map(|a| {
-                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut ediv_memo, &mut theory_axioms);
-                        lower_symbolic_strings(&a1, &mut delta_sorts, &mut cache.str_len_vars, &mut theory_axioms)
+                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut ediv_memo, &mut ext_memo, Some(true), &mut theory_axioms);
+                        lower_symbolic_strings(&a1, &mut delta_sorts, &mut delta_str_len_vars, &mut theory_axioms)
                     })
                     .collect();
                 let pre_assumps_raw: Vec<Term> = assumps
                     .iter()
                     .map(|a| {
-                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut ediv_memo, &mut theory_axioms);
-                        lower_symbolic_strings(&a1, &mut delta_sorts, &mut cache.str_len_vars, &mut theory_axioms)
+                        let a1 = lower_arrays_and_lia(a, &mut delta_sorts, &delta_arr_defs, &mut cache.theory_counter, &mut ediv_memo, &mut ext_memo, Some(true), &mut theory_axioms);
+                        lower_symbolic_strings(&a1, &mut delta_sorts, &mut delta_str_len_vars, &mut theory_axioms)
                     })
                     .collect();
+                collect_guarded_array_axioms(&pre_delta_raw, &pre_assumps_raw, &delta_sorts, &delta_arr_defs, &mut theory_axioms);
                 let lin_defs = collect_linear_defs(&pre_delta_raw, &delta_sorts);
                 let pre_delta: Vec<Term> = pre_delta_raw
                     .iter()
@@ -1895,7 +1906,7 @@ impl Session {
                 if nia_prods.is_empty() {
                     let mut parted = Parted {
                         sigs: &self.fun_sigs,
-                        names: std::mem::take(&mut cache.parted_names),
+                        names: cache.parted_names.clone(),
                         axioms: Vec::new(),
                     };
                     let pre_delta: Vec<Term> = pre_delta.iter().map(|a| parted.part(a, &mut delta_sorts)).collect();
@@ -1904,20 +1915,20 @@ impl Session {
                     theory_axioms.append(&mut parted.axioms);
                     let ack = collect_array_ackermann_axioms(&pre_delta, &theory_axioms);
                     theory_axioms.extend(ack);
-                    cache.parted_names = parted.names;
 
                     let mut ite_axioms: Vec<Term> = Vec::new();
+                    let mut delta_ite_memo = cache.ite_memo.clone();
                     let lifted_delta: Vec<Term> = pre_delta
                         .iter()
-                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut cache.ite_memo, &mut ite_axioms))
+                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut delta_ite_memo, &mut ite_axioms))
                         .collect();
                     let lifted_assumps: Vec<Term> = pre_assumps
                         .iter()
-                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut cache.ite_memo, &mut ite_axioms))
+                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut delta_ite_memo, &mut ite_axioms))
                         .collect();
                     let lifted_theory: Vec<Term> = theory_axioms
                         .iter()
-                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut cache.ite_memo, &mut ite_axioms))
+                        .map(|a| lift_non_bool_ites(a, &mut delta_sorts, &mut cache.ite_counter, &mut delta_ite_memo, &mut ite_axioms))
                         .collect();
 
                     let act = cache.sat.var();
@@ -1936,7 +1947,7 @@ impl Session {
                             formula_memo: &mut cache.formula_memo,
                         };
                         for a in &ite_axioms {
-                            tseitin.assert_top(a, None);
+                            tseitin.assert_top(a, Some(act));
                         }
                         for a in &lifted_theory {
                             tseitin.assert_top(a, Some(act));
@@ -1976,7 +1987,6 @@ impl Session {
                     );
                     // Permanently deactivate this push-frame's activation literal so it cannot leak.
                     cache.sat.add(&[act ^ 1]);
-                    cache.sorts = delta_sorts;
                     self.cdcl_cache = Some(cache);
                     return v;
                 }
@@ -1993,23 +2003,49 @@ impl Session {
         let mut nia_prods: Vec<NonlinearProd> = Vec::new();
         let mut nia_memo: FastMap<(Term, Term), String> = FastMap::default();
         let mut arr_defs: HashMap<String, Term> = HashMap::new();
-        collect_arr_defs(asserts, sorts, &mut arr_defs);
+        let unnamed_asserts: Vec<Term>;
+        let arr_source: &[Term] = if self.named_assertions.is_empty() {
+            asserts
+        } else {
+            unnamed_asserts = asserts
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| self.names.get(*idx).and_then(Option::as_ref).is_none())
+                .map(|(_, a)| a.clone())
+                .collect();
+            &unnamed_asserts
+        };
+        collect_arr_defs(arr_source, sorts, &mut arr_defs);
         let mut ediv_memo: HashMap<(Term, Term), (String, String)> = HashMap::new();
+        let mut ext_memo: std::collections::HashSet<(Term, Term)> = std::collections::HashSet::new();
         let pre_asserts_raw: Vec<Term> = asserts
             .iter()
             .map(|a| {
-                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut theory_axioms);
+                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut ext_memo, Some(true), &mut theory_axioms);
                 lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms)
             })
             .collect();
         let pre_assumps_raw: Vec<Term> = assumps
             .iter()
             .map(|a| {
-                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut theory_axioms);
+                let a1 = lower_arrays_and_lia(a, sorts, &arr_defs, &mut theory_counter, &mut ediv_memo, &mut ext_memo, Some(true), &mut theory_axioms);
                 lower_symbolic_strings(&a1, sorts, &mut str_len_vars, &mut theory_axioms)
             })
             .collect();
-        let lin_defs = collect_linear_defs(&pre_asserts_raw, sorts);
+        collect_guarded_array_axioms(&pre_asserts_raw, &pre_assumps_raw, sorts, &arr_defs, &mut theory_axioms);
+        let unnamed_pre: Vec<Term>;
+        let lin_source: &[Term] = if self.named_assertions.is_empty() {
+            &pre_asserts_raw
+        } else {
+            unnamed_pre = pre_asserts_raw
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| self.names.get(*idx).and_then(Option::as_ref).is_none())
+                .map(|(_, a)| a.clone())
+                .collect();
+            &unnamed_pre
+        };
+        let lin_defs = collect_linear_defs(lin_source, sorts);
         let pre_asserts: Vec<Term> = pre_asserts_raw
             .iter()
             .map(|a2| extract_nonlinear_prods(a2, sorts, &lin_defs, &mut nia_prods, &mut nia_memo, &mut theory_axioms))
@@ -2500,11 +2536,16 @@ impl Session {
                     }
                 }
                 for ((real, value), all) in &mut alike {
-                    if let Some(node) = euf.known(&format!("#int:{}", value.floor())).filter(|_| !real && value.is_int()) {
-                        all.push((node, Term::Int(value.floor())));
+                    if !*real && value.is_int() {
+                        if let Some(node) = euf.known(&format!("#int:{}", value.floor())) {
+                            all.push((node, Term::Int(value.floor())));
+                        }
+                    } else if *real {
+                        if let Some(node) = euf.known(&format!("#real:{value}")) {
+                            all.push((node, Term::Real(value.clone())));
+                        }
                     }
                 }
-                // A number has its own value, whatever stands beside it.
                 let mut valued: Vec<(NodeId, bool, Term, BigRat)> = euf
                     .numbers()
                     .filter_map(|(node, digits)| {
@@ -2512,6 +2553,10 @@ impl Session {
                         Some((node, false, Term::Int(n.clone()), BigRat::from_int(n)))
                     })
                     .collect();
+                valued.extend(euf.reals().filter_map(|(node, text)| {
+                    let r = parse_real_sym(text)?;
+                    Some((node, true, Term::Real(r.clone()), r))
+                }));
                 valued.extend(alike.iter().flat_map(|((real, value), all)| {
                     all.iter().filter(|(_, term)| matches!(term, Term::Var(_))).map(|(node, term)| (*node, *real, term.clone(), value.clone()))
                 }));
@@ -2985,6 +3030,119 @@ fn collect_arr_defs(asserts: &[Term], sorts: &HashMap<String, Sort>, arr_defs: &
     }
 }
 
+fn collect_guarded_array_axioms(
+    terms: &[Term],
+    extra: &[Term],
+    sorts: &HashMap<String, Sort>,
+    arr_defs: &HashMap<String, Term>,
+    axioms: &mut Vec<Term>,
+) {
+    use std::collections::HashSet;
+
+    fn scan_eqs(
+        t: &Term,
+        sorts: &HashMap<String, Sort>,
+        arr_defs: &HashMap<String, Term>,
+        seen: &mut HashSet<Term>,
+        out: &mut Vec<(Term, String, Term)>,
+    ) {
+        match t {
+            Term::Annot { inner, .. } => scan_eqs(inner, sorts, arr_defs, seen, out),
+            Term::ConstArray { val, .. } => scan_eqs(val, sorts, arr_defs, seen, out),
+            Term::App { op, args, .. } => {
+                if op == "=" && args.len() == 2 {
+                    let found = match (&args[0], &args[1]) {
+                        (Term::Var(v), rhs)
+                            if matches!(sorts.get(v), Some(Sort::Array(_, _)))
+                                && !arr_defs.contains_key(v)
+                                && !matches!(rhs, Term::Var(_)) =>
+                        {
+                            Some((v.clone(), rhs.clone()))
+                        }
+                        (lhs, Term::Var(v))
+                            if matches!(sorts.get(v), Some(Sort::Array(_, _)))
+                                && !arr_defs.contains_key(v)
+                                && !matches!(lhs, Term::Var(_)) =>
+                        {
+                            Some((v.clone(), lhs.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((v, rhs)) = found {
+                        if seen.insert(t.clone()) {
+                            out.push((t.clone(), v, rhs));
+                        }
+                    }
+                }
+                for a in args {
+                    scan_eqs(a, sorts, arr_defs, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_selects(t: &Term, out: &mut HashMap<String, Vec<Term>>) {
+        match t {
+            Term::Annot { inner, .. } => scan_selects(inner, out),
+            Term::ConstArray { val, .. } => scan_selects(val, out),
+            Term::App { op, args, .. } => {
+                if op == "select" && args.len() == 2 {
+                    if let Term::Var(v) = &args[0] {
+                        let list = out.entry(v.clone()).or_default();
+                        if !list.contains(&args[1]) {
+                            list.push(args[1].clone());
+                        }
+                    }
+                }
+                for a in args {
+                    scan_selects(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen_eqs: HashSet<Term> = HashSet::new();
+    let mut eqs: Vec<(Term, String, Term)> = Vec::new();
+    for t in terms.iter().chain(extra) {
+        scan_eqs(t, sorts, arr_defs, &mut seen_eqs, &mut eqs);
+    }
+    if eqs.is_empty() {
+        return;
+    }
+    let mut reads_by_var: HashMap<String, Vec<Term>> = HashMap::new();
+    for t in terms.iter().chain(extra).chain(axioms.iter()) {
+        scan_selects(t, &mut reads_by_var);
+    }
+    let mut emitted: HashSet<(Term, Term)> = HashSet::new();
+    for _ in 0..4 {
+        let mut added = false;
+        let mut new_axioms: Vec<Term> = Vec::new();
+        for (eq_term, v, rhs) in &eqs {
+            let Some(idxs) = reads_by_var.get(v).cloned() else { continue };
+            for idx in idxs {
+                if emitted.insert((eq_term.clone(), idx.clone())) {
+                    let lowered = lower_select(rhs, &idx, arr_defs, 0);
+                    scan_selects(&lowered, &mut reads_by_var);
+                    new_axioms.push(Term::app(
+                        "=>",
+                        vec![
+                            eq_term.clone(),
+                            Term::eq(Term::app("select", vec![Term::Var(v.clone()), idx]), lowered),
+                        ],
+                    ));
+                    added = true;
+                }
+            }
+        }
+        axioms.extend(new_axioms);
+        if !added {
+            break;
+        }
+    }
+}
+
 /// Collects targeted Ackermann congruence axioms `(=> (= i j) (= r_i r_j))` for `Array Int ...`
 /// reads whose indices are already compared in the formula, avoiding Nelson-Oppen guessing rounds.
 fn collect_array_ackermann_axioms(pre_asserts: &[Term], theory_axioms: &[Term]) -> Vec<Term> {
@@ -3359,46 +3517,120 @@ fn infer_ite_sort(t: &Term, sorts: &HashMap<String, Sort>) -> Sort {
     }
 }
 
+fn parse_real_sym(s: &str) -> Option<BigRat> {
+    if let Some((num, den)) = s.split_once('/') {
+        let n = BigInt::parse_decimal(num)?;
+        let d = BigInt::parse_decimal(den)?;
+        if d.is_zero() {
+            return None;
+        }
+        Some(BigRat::new(n, d))
+    } else {
+        BigRat::parse_decimal(s)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_arrays_and_lia(
     term: &Term,
     sorts: &mut HashMap<String, Sort>,
     arr_defs: &HashMap<String, Term>,
     counter: &mut usize,
     ediv_memo: &mut HashMap<(Term, Term), (String, String)>,
+    ext_memo: &mut std::collections::HashSet<(Term, Term)>,
+    polarity: Option<bool>,
     axioms: &mut Vec<Term>,
 ) -> Term {
     match term {
         Term::Annot { inner, named, patterns } => Term::Annot {
-            inner: Box::new(lower_arrays_and_lia(inner, sorts, arr_defs, counter, ediv_memo, axioms)),
+            inner: Box::new(lower_arrays_and_lia(inner, sorts, arr_defs, counter, ediv_memo, ext_memo, polarity, axioms)),
             named: named.clone(),
             patterns: patterns.clone(),
         },
         Term::ConstArray { sort, val } => Term::ConstArray {
             sort: sort.clone(),
-            val: Box::new(lower_arrays_and_lia(val, sorts, arr_defs, counter, ediv_memo, axioms)),
+            val: Box::new(lower_arrays_and_lia(val, sorts, arr_defs, counter, ediv_memo, ext_memo, None, axioms)),
         },
         Term::App { op, indices, args } => {
+            if op == "not" && args.len() == 1 && polarity == Some(true) {
+                if let Term::App { op: eq_op, args: eq_args, .. } = &args[0] {
+                    if eq_op == "=" && eq_args.len() == 2 {
+                        let a = lower_arrays_and_lia(&eq_args[0], sorts, arr_defs, counter, ediv_memo, ext_memo, None, axioms);
+                        let b = lower_arrays_and_lia(&eq_args[1], sorts, arr_defs, counter, ediv_memo, ext_memo, None, axioms);
+                        if let Some(key_sort) = infer_array_key_sort(&a, sorts).or_else(|| infer_array_key_sort(&b, sorts)) {
+                            *counter += 1;
+                            let wname = format!("__arr_ext_{}", *counter);
+                            sorts.insert(wname.clone(), key_sort);
+                            let w = Term::Var(wname);
+                            let s0 = lower_select(&a, &w, arr_defs, 0);
+                            let s1 = lower_select(&b, &w, arr_defs, 0);
+                            return Term::not(Term::eq(s0, s1));
+                        }
+                        return Term::not(Term::eq(a, b));
+                    }
+                }
+            }
             let largs: Vec<Term> = args
                 .iter()
-                .map(|a| lower_arrays_and_lia(a, sorts, arr_defs, counter, ediv_memo, axioms))
+                .enumerate()
+                .map(|(i, a)| {
+                    let child_pol = match op.as_str() {
+                        "and" | "or" => polarity,
+                        "not" => polarity.map(|p| !p),
+                        "=>" if args.len() >= 2 => {
+                            if i + 1 < args.len() {
+                                polarity.map(|p| !p)
+                            } else {
+                                polarity
+                            }
+                        }
+                        "ite" if args.len() == 3 && i >= 1 => polarity,
+                        _ => None,
+                    };
+                    lower_arrays_and_lia(a, sorts, arr_defs, counter, ediv_memo, ext_memo, child_pol, axioms)
+                })
                 .collect();
             match op.as_str() {
                 "select" if largs.len() == 2 => lower_select(&largs[0], &largs[1], arr_defs, 0),
+                "=" if largs.len() == 2 && polarity != Some(true) => {
+                    if let Some(key_sort) = infer_array_key_sort(&largs[0], sorts)
+                        .or_else(|| infer_array_key_sort(&largs[1], sorts))
+                    {
+                        let key = (largs[0].clone(), largs[1].clone());
+                        if ext_memo.insert(key) {
+                            *counter += 1;
+                            let wname = format!("__arr_ext_{}", *counter);
+                            sorts.insert(wname.clone(), key_sort);
+                            let w = Term::Var(wname);
+                            let s0 = lower_select(&largs[0], &w, arr_defs, 0);
+                            let s1 = lower_select(&largs[1], &w, arr_defs, 0);
+                            axioms.push(Term::app(
+                                "=>",
+                                vec![Term::not(Term::eq(largs[0].clone(), largs[1].clone())), Term::not(Term::eq(s0, s1))],
+                            ));
+                        }
+                    }
+                    Term::eq(largs[0].clone(), largs[1].clone())
+                }
                 "not" if largs.len() == 1 => {
-                    // Array extensionality for `(not (= a b))` on `Array K V`:
-                    // `a != b  <=>  exists k: K . select(a, k) != select(b, k)` (Skolemized to fresh witness).
                     if let Term::App { op: eq_op, args: eq_args, .. } = &largs[0] {
                         if eq_op == "=" && eq_args.len() == 2 {
                             if let Some(key_sort) = infer_array_key_sort(&eq_args[0], sorts)
                                 .or_else(|| infer_array_key_sort(&eq_args[1], sorts))
                             {
-                                *counter += 1;
-                                let wname = format!("__arr_ext_{}", *counter);
-                                sorts.insert(wname.clone(), key_sort);
-                                let w = Term::Var(wname);
-                                let s0 = lower_select(&eq_args[0], &w, arr_defs, 0);
-                                let s1 = lower_select(&eq_args[1], &w, arr_defs, 0);
-                                return Term::not(Term::eq(s0, s1));
+                                let key = (eq_args[0].clone(), eq_args[1].clone());
+                                if ext_memo.insert(key) {
+                                    *counter += 1;
+                                    let wname = format!("__arr_ext_{}", *counter);
+                                    sorts.insert(wname.clone(), key_sort);
+                                    let w = Term::Var(wname);
+                                    let s0 = lower_select(&eq_args[0], &w, arr_defs, 0);
+                                    let s1 = lower_select(&eq_args[1], &w, arr_defs, 0);
+                                    axioms.push(Term::app(
+                                        "=>",
+                                        vec![Term::not(Term::eq(eq_args[0].clone(), eq_args[1].clone())), Term::not(Term::eq(s0, s1))],
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3503,6 +3735,11 @@ fn lower_arrays_and_lia(
                     let kname = format!("__is_int_{}", *counter);
                     sorts.insert(kname.clone(), Sort::Int);
                     let k = Term::Var(kname);
+                    axioms.push(Term::app("<=", vec![k.clone(), largs[0].clone()]));
+                    axioms.push(Term::app(
+                        "<",
+                        vec![largs[0].clone(), Term::app("+", vec![k.clone(), Term::Int(BigInt::one())])],
+                    ));
                     Term::eq(largs[0].clone(), k)
                 }
                 _ => Term::App { op: op.clone(), indices: indices.clone(), args: largs },

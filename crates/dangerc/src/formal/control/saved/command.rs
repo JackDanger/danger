@@ -1020,7 +1020,7 @@ fn decide_as(request: &Request, module: &str, program: &Program) -> Result<Answe
     match &book {
         Some(book) if !request.fresh => {
             trail::follow(&book.trail);
-            trail::grant(if request.check { book.granted() } else { Vec::new() });
+            trail::grant(if request.check { book.granted(&request.variants) } else { Vec::new() });
         }
         _ => trail::forget(),
     }

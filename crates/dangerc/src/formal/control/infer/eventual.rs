@@ -513,26 +513,99 @@ impl Search<'_, '_> {
         let mut mine: Set = leaves(&state, &state, &system.state).into_iter().flatten().collect();
         mine.extend(system.params.iter().map(|p| p.1));
         mine.extend(system.state.slots.iter().flat_map(|s| [s.index, s.exists]));
+        let has_symbolic_fair = system
+            .world
+            .procs
+            .iter()
+            .enumerate()
+            .any(|(set, shape)| system.fair[set] && !system.idle[set] && shape.symbolic);
+        let mut quiet_parts = Vec::new();
+        for other in 0..system.state.slots.len() {
+            let other_set = system.state.slots[other].set;
+            if !system.fair[other_set] || system.idle[other_set] {
+                continue;
+            }
+            for s in system.stops.iter().filter(|s| s.slot == other) {
+                let loc = &system.locations[other_set][s.from];
+                let en = if let Some((_, timeout)) = loc.receive() {
+                    self.receive_may_step(other, timeout)
+                } else if self.terms.constants(&[s.enabled]).iter().all(|t| mine.contains(t)) {
+                    s.enabled
+                } else {
+                    self.terms.bool(true)
+                };
+                let parts: Vec<T> = s
+                    .here
+                    .iter()
+                    .copied()
+                    .chain([system.state.slots[other].exists, en])
+                    .collect();
+                let moves = self.terms.and(&parts);
+                quiet_parts.push(self.terms.not(moves));
+            }
+        }
+        let all_fair_quiet = self.terms.and(&quiet_parts);
         let mut out = Vec::new();
         for slot in 0..system.state.slots.len() {
             let set = system.state.slots[slot].set;
             let mut any = Vec::new();
             for stop in system.stops.iter().filter(|s| s.slot == slot) {
                 let location = &system.locations[set][stop.from];
+                let is_idle_tick = system.idle[set] && location.text != "start";
+                if is_idle_tick && has_symbolic_fair {
+                    continue;
+                }
+                let has_step = system
+                    .transitions
+                    .iter()
+                    .chain(&system.mirrored)
+                    .any(|t| t.slot == slot && t.from == stop.from);
+                if !has_step {
+                    continue;
+                }
                 if let Some((defers, timeout)) = location.receive() {
-                    if system.transitions.iter().any(|t| t.slot == slot && t.from == stop.from) {
-                        let ready = self.receive_able(slot, defers, timeout, location.line);
-                        let parts: Vec<T> = stop.here.iter().copied().chain([ready]).collect();
-                        any.push(self.terms.and(&parts));
+                    let ready = self.receive_able(slot, defers, timeout, location.line);
+                    let mut parts: Vec<T> = stop.here.iter().copied().chain([ready]).collect();
+                    if is_idle_tick {
+                        parts.push(all_fair_quiet);
                     }
+                    any.push(self.terms.and(&parts));
                 } else if self.terms.constants(&[stop.enabled]).iter().all(|t| mine.contains(t)) {
-                    let parts: Vec<T> = stop.here.iter().copied().chain([stop.enabled]).collect();
+                    let mut parts: Vec<T> = stop.here.iter().copied().chain([stop.enabled]).collect();
+                    if is_idle_tick {
+                        parts.push(all_fair_quiet);
+                    }
                     any.push(self.terms.and(&parts));
                 }
             }
             out.push(self.terms.or(&any));
         }
         out
+    }
+
+    fn receive_may_step(&mut self, slot: usize, timeout: bool) -> T {
+        if timeout {
+            return self.terms.bool(true);
+        }
+        let system = self.system;
+        let (set, me) = (system.state.slots[slot].set, system.state.slots[slot].index);
+        let zero = self.terms.bv(64, 0);
+        let mut ready = Vec::new();
+        for (family, _) in system.world.mail.families.iter().enumerate().filter(|(_, f)| f.to == set) {
+            let total = system
+                .world
+                .mail
+                .tracked
+                .iter()
+                .position(|t| (t.family, t.seen, t.keep.as_slice()) == (family, super::super::mail::Seen::Waiting, &[0]));
+            let Some(total) = total else {
+                return self.terms.bool(true);
+            };
+            let all = system.world.mail.read(&system.world, &mut self.terms, &system.state, total, &[me]);
+            let empty = self.terms.eq(all, zero);
+            ready.push(self.terms.not(empty));
+        }
+        self.terms.or(&ready)
     }
 
     /// Whether the process in `slot` can take a `receive` step in the current state: always when
@@ -2289,7 +2362,7 @@ impl Search<'_, '_> {
             if p_next == p || self.terms.as_bool(p_next) == Some(true) {
                 continue;
             }
-            let mut given = step.when.clone();
+            let mut given: Vec<T> = step.when.iter().filter(|t| !step.room.contains(t)).copied().collect();
             for site in step.sites.iter().filter(|s| s.kind == Kind::Panic || (s.kind == Kind::Overflow && overflow == Overflow::Excluded)) {
                 given.push(self.terms.not(site.when));
             }
@@ -2425,6 +2498,20 @@ impl Search<'_, '_> {
                     let (defers, _) = loc.receive()?;
                     let mut e = super::super::eval::Eval::new(&system.world, &mut self.terms, system.state.clone());
                     if !e.never_deferred(rh.family, defers, loc.line) {
+                        return None;
+                    }
+                    let has_recv_step = system
+                        .transitions
+                        .iter()
+                        .chain(&system.mirrored)
+                        .any(|t| {
+                            t.slot == rh.receiver
+                                && t.from == pc as usize
+                                && t.arrival
+                                    .as_ref()
+                                    .is_some_and(|a| a.choices.iter().any(|c| c.family == rh.family))
+                        });
+                    if !has_recv_step {
                         return None;
                     }
                 }

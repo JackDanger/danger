@@ -81,10 +81,14 @@ fn a_wrong_trail_proves_nothing_and_hides_nothing() {
 #[test]
 fn a_file_grants_what_every_proof_of_it_is_given() {
     use crate::formal::control::eval::Kind::{Ghost, Overflow, Panic, Unread};
-    let granted = |text: &str| Book::parse(text).granted();
+    let granted = |text: &str| Book::parse(text).granted(&[]);
     assert_eq!(granted("proof a { given overflow; given panic; }\nproof b { given overflow; }\nproof panic { open; }"), [Overflow]);
     assert_eq!(granted("proof a { given panic; given overflow; }"), [Overflow, Panic, Unread, Ghost]);
     assert!(granted("proof a { given overflow; }\nproof b { }").is_empty());
+    assert!(granted("proof live { open unless N; }").is_empty());
+    assert!(granted("proof panic { open; }").is_empty());
+    assert!(Book::parse("proof [fast] a { given overflow; }").granted(&[]).is_empty());
+    assert_eq!(Book::parse("proof [fast] a { given overflow; }").granted(&["fast".to_owned()]), [Overflow]);
 }
 
 /// Claims proved apart each say what they hold, and a check holds no more than that for each.
