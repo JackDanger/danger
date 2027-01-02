@@ -6,15 +6,16 @@
 //! cell NAME [guarded by MUTEX] {
 //!     var V: bool | u8 .. u64 = INIT;
 //!     transition T(a: u64, ..) [when GUARD] [notifies all | one] { V = EXPR; if C { .. } else { .. } }
-//!     wait W(a: u64, ..) until PRED [for D];
+//!     wait W(a: u64, ..) until PRED [unless S, ..] [for D];
 //! }
+//! stop S;                                         a cancellation or shutdown that ends the waits naming it
 //! anchor A;                                       a resource tasks and jobs use
 //! task T [on POOL] captures A, B { .. }           also `job J(x: u64) on POOL captures A { .. }`
 //! ```
 //!
 //! Statements: `NAME.T(e, ..);`, `let ok: bool = NAME.try_T(e, ..);`, `NAME.wait_W(x, ..);`,
-//! `let woke: bool = NAME.wait_W(x, ..) for D;` and `release A;`. Expressions: `NAME.V` in a proc
-//! (one atomic load) or a claim, and `A.released()`.
+//! `let woke: bool = NAME.wait_W(x, ..) for D;`, `S.stop();` and `release A;`. Expressions: `NAME.V`
+//! in a proc (one atomic load) or a claim, `A.released()` and `S.stopped()`.
 //!
 //! The vars of a cell are packed in 64-bit words, as the C++ packs them, in `shared __cell_NAME:
 //! u64` (or `[u64; K]` when they need more than one word). A transition of an atomic cell is a
@@ -23,7 +24,12 @@
 //! own, and it must stand in a `lock .. = MUTEX { .. }` block. A guard that is false sets `aux
 //! __rf_NAME_T`, and `invariant NAME_T_refused: !__rf_NAME_T;` is the claim that none is. A guarded
 //! cell owns `condvar NAME;`, which its waits wait on and its `notifies` transitions notify, so
-//! `src/parser/host.rs` writes those out after this pass. An anchor is `shared __anchor_A: bool`,
+//! `src/parser/host.rs` writes those out after this pass. So does an atomic cell with a wait or a
+//! `notifies`: its waits are `lock`s of its leaf mutex (then level 1, so that the notify, a host
+//! statement, is under a lock above `__host`) that wait on its condition variable. A stop is `shared
+//! __stop_S: bool`; `S.stop();` sets it under the lock of each cell with a wait `unless S`, and then
+//! notifies that cell, so a waiter that checked the flag under the lock is asleep when the notify
+//! comes, and `NAME_lost_wakeup` says whether a stop leaves one asleep. An anchor is `shared __anchor_A: bool`,
 //! which `release A;` sets, and each task and job that captures it adds `invariant T_within_A`.
 
 use crate::diag::{Error, Result};
@@ -38,13 +44,24 @@ pub struct Emitted {
     pub cells: Vec<Cell>,
     pub anchors: Vec<Anchor>,
     pub works: Vec<Work>,
+    /// `stop S;`: a cancellation source or a shutdown, which ends every wait that names it.
+    pub stops: Vec<Stop>,
     /// Each `param` a cell reads, with its type and value, for the C++ constants.
     pub params: Vec<(String, String, Tokens)>,
 }
 
 impl Emitted {
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty() && self.anchors.is_empty()
+        self.cells.is_empty() && self.anchors.is_empty() && self.stops.is_empty()
+    }
+
+    pub fn stop(&self, name: &str) -> Option<&Stop> {
+        self.stops.iter().find(|s| s.name == name)
+    }
+
+    /// The cells with a wait that `stop` ends, in the model's order.
+    pub fn stopped_by(&self, stop: &str) -> Vec<&Cell> {
+        self.cells.iter().filter(|c| c.waits.iter().any(|w| w.unless.iter().any(|u| u == stop))).collect()
     }
 
     pub fn cell(&self, name: &str) -> Option<&Cell> {
@@ -141,6 +158,8 @@ pub struct Wait {
     pub args: Vec<Arg>,
     pub pred: Expr,
     pub timeout: Option<Tokens>,
+    /// `unless S, ..`: the stops that end it; then a call says whether `pred` held when it ended.
+    pub unless: Vec<String>,
     pub line: u32,
 }
 
@@ -186,9 +205,24 @@ impl Cell {
         self.transitions.iter().any(|t| t.notifies.is_some())
     }
 
-    fn has_condvar(&self) -> bool {
-        self.guarded.is_some() && (self.notifies() || !self.waits.is_empty())
+    /// A guarded cell with a wait or a notify, or an atomic cell with one: it has a condition variable.
+    pub fn has_condvar(&self) -> bool {
+        self.notifies() || !self.waits.is_empty()
     }
+
+    /// The lock a wait of the cell releases while it sleeps, and a stop takes before it notifies.
+    pub fn wait_lock(&self) -> String {
+        self.guarded.clone().unwrap_or_else(|| format!("__cell_{}_lock", self.name))
+    }
+}
+
+/// `stop S;`: a cancellation source (a query killed while it waits) or a shutdown (every waiter):
+/// `S.stop()` ends every wait that says `unless S`, now and later.
+#[derive(Debug, Clone)]
+pub struct Stop {
+    pub name: String,
+    pub host: Option<(Option<String>, String)>,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -607,19 +641,29 @@ fn cell_item(tokens: &[Token], i: usize, attrs: &[Token]) -> Result<(Cell, usize
                 let end = next_at_depth(inner, at, &[";"]).ok_or_else(|| Error::at(line, format!("{wwhat} ends with `;`")))?;
                 let rest = &inner[at..end];
                 if !rest.first().is_some_and(|u| u.is("until")) {
-                    return Err(Error::at(line, format!("the item is `wait {wn}(..) until PRED;` or `wait {wn}(..) until PRED for D;`")));
+                    return Err(Error::at(line, format!("the item is `wait {wn}(..) until PRED [unless S, ..] [for D];`")));
                 }
                 let rest = &rest[1..];
                 let for_at = rest.iter().position(|f| f.is("for"));
-                let (pred, timeout) = match for_at {
+                let (rest, timeout) = match for_at {
                     Some(f) => (&rest[..f], Some(rest[f + 1..].to_vec()).filter(|d| !d.is_empty())),
                     None => (rest, None),
                 };
                 if for_at.is_some() && timeout.is_none() {
                     return Err(Error::at(line, format!("{wwhat}: `for D`, the most ticks it waits")));
                 }
+                let (pred, unless) = match rest.iter().position(|u| u.is("unless")) {
+                    Some(u) => {
+                        let names: Vec<String> = split_top(&rest[u + 1..], ",").iter().map(|n| render(n)).collect();
+                        if names.is_empty() || names.iter().any(|n| n.is_empty() || n.contains(' ')) {
+                            return Err(Error::at(line, format!("{wwhat}: `unless S, ..` names the stops that end it")));
+                        }
+                        (&rest[..u], names)
+                    }
+                    None => (rest, Vec::new()),
+                };
                 let pred = parse_expr(pred, line, true)?;
-                cell.waits.push(Wait { name: wn, args, pred, timeout, line });
+                cell.waits.push(Wait { name: wn, args, pred, timeout, unless, line });
                 k = end + 1;
             }
             _ => return Err(Error::at(line, format!("{what} holds `var`, `transition` and `wait` items, not `{}`", t.text))),
@@ -680,8 +724,8 @@ impl Cell {
                     return Err(Error::at(t.line, format!("transition `{}.{}`: the argument `{}` has the name of a var", self.name, t.name, a.name)));
                 }
             }
-            if t.notifies.is_some() && self.guarded.is_none() {
-                return Err(Error::at(t.line, format!("transition `{}.{}` notifies, and only a cell `guarded by` a mutex has a condition variable", self.name, t.name)));
+            if t.notifies.is_some() && self.guarded.is_none() && self.words > 1 {
+                return Err(Error::at(t.line, format!("transition `{}.{}` notifies, and an atomic cell has a condition variable only when its vars fit in 64 bits", self.name, t.name)));
             }
             let of = |n: &str| scope(&t.args, n);
             if let Some(g) = &t.guard {
@@ -860,6 +904,26 @@ impl Writer<'_> {
         Ok(s)
     }
 
+    /// `S.stop();`: the flag set under the lock each cell with a wait `unless S` waits under, then that cell's
+    /// notify, so a waiter that checked the flag under the lock is asleep when the notify comes (the C++ stop
+    /// source wakes each waiter's cell the same way, under the cell's wake mutex).
+    fn stop(&self, s: &str, locks: &[(String, usize)], at: usize, line: u32) -> Result<String> {
+        let cells = self.emitted.stopped_by(s);
+        if cells.is_empty() {
+            return Ok(format!("store __stop_{s} = true;"));
+        }
+        let mut code = String::new();
+        for c in cells {
+            let lock = c.wait_lock();
+            if locks.iter().any(|(l, close)| *l == lock && *close > at) {
+                return Err(Error::at(line, format!("`{s}.stop();` takes `{lock}`, under which cell `{}` waits, to wake its waiters: call it outside the `lock .. = {lock}` block", c.name)));
+            }
+            let n = self.fresh();
+            code.push_str(&format!("lock __st{n} = {lock} {{ store __stop_{s} = true; }} notify_all {}; ", c.name));
+        }
+        Ok(code)
+    }
+
     /// The condition of `CELL.wait_W(args)`, with each argument's tokens in place of its name.
     fn predicate(&self, cell: &Cell, w: &Wait, actual: &[Tokens], line: u32) -> Result<String> {
         if actual.len() != w.args.len() {
@@ -914,7 +978,7 @@ fn place_of(word: &str) -> Option<Place> {
 
 /// The tokens with every cell, anchor and capture written as Danger, and what the emitter needs.
 pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
-    let any = tokens.iter().enumerate().any(|(i, t)| (t.is("cell") || t.is("anchor")) && is_item_start(&tokens, i) && tokens.get(i + 1).is_some_and(Token::is_ident));
+    let any = tokens.iter().enumerate().any(|(i, t)| (t.is("cell") || t.is("anchor") || t.is("stop")) && is_item_start(&tokens, i) && tokens.get(i + 1).is_some_and(Token::is_ident) && (!t.is("stop") || tokens.get(i + 2).is_some_and(|s| s.is(";"))));
     if !any {
         return Ok((tokens, Emitted::default()));
     }
@@ -943,7 +1007,8 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
         let t = &tokens[i];
         let top = depth == 0 && is_item_start(&tokens, i);
         let named = tokens.get(i + 1).is_some_and(Token::is_ident);
-        if top && named && (t.is("cell") || t.is("anchor")) {
+        let stop_item = t.is("stop") && tokens.get(i + 2).is_some_and(|s| s.is(";"));
+        if top && named && (t.is("cell") || t.is("anchor") || stop_item) {
             // The attribute right before it is the item's.
             let mut attrs = Vec::new();
             if rest.last().is_some_and(|l| l.is("]")) {
@@ -959,6 +1024,13 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
                 if k > 0 && rest[k - 1].is("#") {
                     attrs = rest.split_off(k - 1);
                 }
+            }
+            if stop_item {
+                let name = tokens[i + 1].text.clone();
+                let host = host_of(&attrs, t.line, &format!("stop `{name}`"))?;
+                emitted.stops.push(Stop { name, host, line: t.line });
+                i += 3;
+                continue;
             }
             if t.is("anchor") {
                 let line = t.line;
@@ -1000,9 +1072,9 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
     }
     // Names and expressions.
     let mut seen = std::collections::BTreeSet::new();
-    for (name, line) in emitted.cells.iter().map(|c| (&c.name, c.line)).chain(emitted.anchors.iter().map(|a| (&a.name, a.line))) {
+    for (name, line) in emitted.cells.iter().map(|c| (&c.name, c.line)).chain(emitted.anchors.iter().map(|a| (&a.name, a.line))).chain(emitted.stops.iter().map(|s| (&s.name, s.line))) {
         if !seen.insert(name.clone()) {
-            return Err(Error::at(line, format!("`{name}` names two cells or anchors")));
+            return Err(Error::at(line, format!("`{name}` names two cells, anchors or stops")));
         }
     }
     let mut used_params = std::collections::BTreeSet::new();
@@ -1025,8 +1097,21 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
         used_params.extend(names.into_iter().filter(|n| params.iter().any(|p| p.0 == *n)));
     }
     for cell in &emitted.cells {
-        if cell.guarded.is_none() && !cell.waits.is_empty() {
-            return Err(Error::at(cell.line, format!("cell `{}` has a `wait`, and only a cell `guarded by` a mutex has a condition variable", cell.name)));
+        if cell.guarded.is_none() && !cell.waits.is_empty() && cell.words > 1 {
+            return Err(Error::at(cell.line, format!("cell `{}` has a `wait`, and an atomic cell has a condition variable only when its vars fit in 64 bits", cell.name)));
+        }
+        for w in &cell.waits {
+            for u in &w.unless {
+                if emitted.stops.iter().all(|s| s.name != *u) {
+                    return Err(Error::at(w.line, format!("wait `{}.{}` is `unless {u}`, and there is no `stop {u};`", cell.name, w.name)));
+                }
+                if w.args.iter().any(|a| a.name == *u) {
+                    return Err(Error::at(w.line, format!("wait `{}.{}`: the argument `{u}` has the name of a stop", cell.name, w.name)));
+                }
+            }
+            if w.unless.len() != w.unless.iter().collect::<std::collections::BTreeSet<_>>().len() {
+                return Err(Error::at(w.line, format!("wait `{}.{}` names a stop twice", cell.name, w.name)));
+            }
         }
         for w in &cell.waits {
             let param = |n: &str| params.iter().find(|p| p.0 == n).and_then(|p| Ty::read(&p.1));
@@ -1047,7 +1132,7 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
     }
     let writer = Writer { emitted: &emitted, fresh: std::cell::Cell::new(0), refusable: Default::default() };
     let mut out = writer.rewrite(&rest)?;
-    let line = emitted.cells.first().map(|c| c.line).or(emitted.anchors.first().map(|a| a.line)).unwrap_or(1);
+    let line = emitted.cells.first().map(|c| c.line).or(emitted.anchors.first().map(|a| a.line)).or(emitted.stops.first().map(|s| s.line)).unwrap_or(1);
     let mut items = String::new();
     for cell in &emitted.cells {
         let init = |v: &Var| v.init.danger(&|n: &str| n.to_string(), &|_, _| String::new());
@@ -1058,7 +1143,9 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
             items.push_str(&format!("shared __cell_{}: [u64; {}] = [{}]; ", cell.name, cell.words, words.join(", ")));
         }
         if cell.guarded.is_none() {
-            items.push_str(&format!("shared __cell_{}_lock: Mutex<bool> level 0 = false; ", cell.name));
+            // A notify is a host statement, which takes `__host` (level 0): the lock it is under is above it.
+            let level = if cell.has_condvar() { 1 } else { 0 };
+            items.push_str(&format!("shared __cell_{}_lock: Mutex<bool> level {level} = false; ", cell.name));
         }
         if cell.has_condvar() {
             items.push_str(&format!("condvar {}; ", cell.name));
@@ -1069,6 +1156,9 @@ pub fn expand(tokens: Vec<Token>) -> Result<(Vec<Token>, Emitted)> {
     }
     for a in &emitted.anchors {
         items.push_str(&format!("shared __anchor_{}: bool = false; ", a.name));
+    }
+    for s in &emitted.stops {
+        items.push_str(&format!("shared __stop_{}: bool = false; ", s.name));
     }
     for w in &emitted.works {
         for a in &w.captures {
@@ -1140,6 +1230,22 @@ impl Writer<'_> {
                 }
                 return Err(Error::at(line, format!("an anchor has `{}.released()` and nothing else", t.text)));
             }
+            // `S.stop();` and `S.stopped()`
+            if t.is_ident() && self.emitted.stop(&t.text).is_some() && tokens.get(i + 1).is_some_and(|d| d.is(".")) && (i == 0 || !tokens[i - 1].is(".")) {
+                let called = |m: &str| tokens.get(i + 2).is_some_and(|r| r.is(m)) && tokens.get(i + 3).is_some_and(|o| o.is("(")) && tokens.get(i + 4).is_some_and(|c| c.is(")"));
+                if called("stopped") {
+                    let code = if place == Place::Claim { format!("__stop_{}", t.text) } else { format!("(load __stop_{})", t.text) };
+                    out.extend(toks(&code, line));
+                    i += 5;
+                    continue;
+                }
+                if called("stop") && place == Place::Code && start && tokens.get(i + 5).is_some_and(|s| s.is(";")) {
+                    out.extend(toks(&self.stop(&t.text, &locks, i, line)?, line));
+                    i += 6;
+                    continue;
+                }
+                return Err(Error::at(line, format!("a stop has `{}.stop();`, a statement of a proc, a task, a job or a callback, and `{}.stopped()`", t.text, t.text)));
+            }
             let cell = (t.is_ident() && tokens.get(i + 1).is_some_and(|d| d.is(".")) && (i == 0 || !tokens[i - 1].is(".")))
                 .then(|| self.emitted.cell(&t.text))
                 .flatten();
@@ -1152,6 +1258,12 @@ impl Writer<'_> {
             let Some(member) = tokens.get(i + 2).filter(|m| m.is_ident()).map(|m| m.text.clone()) else {
                 return Err(Error::at(line, format!("`{}.` names a var, a transition or a wait of the cell", cell.name)));
             };
+            // `CELL.sleeping(P)`, `CELL.timed(P)`, `CELL.waiters()` in a claim: the cell's condition variable's.
+            if place == Place::Claim && cell.has_condvar() && ["sleeping", "timed", "waiters"].contains(&member.as_str()) && tokens.get(i + 3).is_some_and(|o| o.is("(")) {
+                out.extend(tokens[i..i + 3].iter().cloned());
+                i += 3;
+                continue;
+            }
             let under_guard = || cell.guarded.as_ref().is_none_or(|m| locks.iter().any(|(l, _)| l == m));
             let need_guard = |what: &str| -> Result<()> {
                 if under_guard() {
@@ -1208,10 +1320,16 @@ impl Writer<'_> {
                     _ => return Err(Error::at(line, format!("the statement is `{}.{member}(..);` or `let woke: bool = {}.{member}(..) for D;`", cell.name, cell.name))),
                 };
                 let innermost = locks.iter().filter(|(_, c)| *c > i).min_by_key(|(_, c)| *c).map(|(m, _)| m.clone());
-                if innermost.as_deref() != cell.guarded.as_deref() {
+                if cell.guarded.is_some() && innermost.as_deref() != cell.guarded.as_deref() {
                     return Err(Error::at(line, format!("wait `{}.{wn}` is a statement of a `lock .. = {} {{ .. }}` block, which it releases while it waits", cell.name, cell.guarded.as_deref().unwrap_or(""))));
                 }
-                if bound && timeout.is_none() {
+                if !w.unless.is_empty() && !bound {
+                    return Err(Error::at(
+                        line,
+                        format!("wait `{}.{wn}` ends when `{}` stops, too: its outcome is a `bool` the code must handle, `let ok: bool = {}.{member}(..);` (false: stopped{})", cell.name, w.unless.join("` or `"), cell.name, if timeout.is_some() { " or timed out" } else { "" }),
+                    ));
+                }
+                if bound && timeout.is_none() && w.unless.is_empty() {
                     return Err(Error::at(line, format!("wait `{}.{wn}` with no timeout ends when its predicate holds: write it as a statement, or give it `for D`", cell.name)));
                 }
                 if !bound && !start {
@@ -1219,7 +1337,28 @@ impl Writer<'_> {
                 }
                 let pred = self.predicate(cell, w, &actual, line)?;
                 let timeout = timeout.map(|d| format!(" for ({})", render(&d))).unwrap_or_default();
-                let code = format!("wait {} until {pred}{timeout};", cell.name);
+                let mut until = pred.clone();
+                for u in &w.unless {
+                    until = format!("({until}) || (load __stop_{u})");
+                }
+                // A stoppable wait's `bool` is its predicate when it ends, not the condition it waits for.
+                let result = match (&binding, w.unless.is_empty()) {
+                    (Some((ok, _)), false) => format!(" {ok} = {pred};"),
+                    _ => String::new(),
+                };
+                let mut code = format!("wait {} until {until}{timeout};{result}", cell.name);
+                if cell.guarded.is_none() {
+                    // An atomic cell's wait releases the cell's own leaf lock, which its notifying transitions take.
+                    let n = self.fresh();
+                    let head = match &binding {
+                        Some((ok, keep)) => {
+                            out.truncate(*keep);
+                            format!("let {ok}: bool = ")
+                        }
+                        None => String::new(),
+                    };
+                    code = format!("lock __cw{n} = __cell_{}_lock {{ {head}{code} }}", cell.name);
+                }
                 out.extend(toks(&code, line));
                 i = end + 1;
                 continue;

@@ -922,8 +922,14 @@ anchors, tasks and jobs as C++ types in `namespace danger::host`: `cell::NAME<Ho
 with compare-and-swap transitions, or a struct under a mutex past 64 bits), `cell::NAME<Host, Mutex>`
 for a cell `guarded by` a mutex (its members take the held mutex and are `requires_capability` of it,
 so the locks header of `--guards` is included by `--locks-include`), `Anchored`, `Task` and `Job`, and
-the `DANGER_CELL_<cell>` and `DANGER_ANCHOR_<anchor>` member macros. See
-[host-emit.md](host-emit.md); `tests/host_emit.rs` compiles one with Clang under ClickHouse's warnings.
+the `DANGER_CELL_<cell>` and `DANGER_ANCHOR_<anchor>` member macros. A `stop S;` of the model is
+`StopSource<Stop::S, Host>` (`DANGER_STOP_<stop>`): `stop()` ends every wait `unless S` that runs or
+comes later, and such a wait is `[[nodiscard]] bool wait_W(..)` (false: stopped, or past its
+deadline, for `wait_W_until(.., deadline, ..)`). An atomic cell has waits too, woken by its
+`notifies` transitions. A wait with no deadline under a leveled lock it does not release calls
+`Host::unguarded(Cell)`; the optional hooks `Host::waiting`, `woke`, `notified` and `stopped` trace
+each sleep, end, notify and stop. See [host-emit.md](host-emit.md); `tests/host_emit.rs` compiles
+one with Clang under ClickHouse's warnings.
 
 What is proved and what is checked: the order rules are checked at compile time, and with them no
 set of threads waits for one another on locks or semaphores, for any number of threads, elements or

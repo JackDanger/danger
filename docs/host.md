@@ -38,6 +38,7 @@ Every form here is sugar. The parser rewrites it into ordinary Danger (`shared`,
 | `cell NAME [guarded by M] { var ..; transition ..; wait ..; }` | A component's protocol state and the only transitions that change it, emitted as C++ by `danger host --header` ([host-emit.md](host-emit.md)) |
 | `NAME.T(..);`, `let ok = NAME.try_T(..);`, `NAME.wait_W(..);`, `NAME.V` | Take a transition (a false guard breaks `NAME_T_refused`), try it, wait for a predicate under the guard, read a var |
 | `anchor A;`, `task T .. captures A { .. }`, `release A;` | A resource tasks and jobs use; `T_within_A` says none outlives it |
+| `stop S;`, `wait W(..) until P unless S;`, `S.stop();`, `S.stopped()` | A query's cancellation or a server's shutdown: every wait that names it ends, with the outcome `false` |
 
 In claims: `T.scheduled()`, `T.running()`, `T.active()`, `T.delayed()`, `CV.waiters()`,
 `POOL.free()`, `POOL.queued()`, `POOL.busy()`, `EVENTS.queued()`, and who holds a lock and who is

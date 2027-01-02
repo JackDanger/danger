@@ -111,6 +111,73 @@ cell sync_state guarded by state_mutex {
   parameter `const watch<Host> & watch_cell` (only that wait). `DANGER_CELL_sync_state(Host, Mutex)` declares the member, bound to the mutex
   member when both are of one class (declare the mutex first).
 
+### Stops, deadlines and the waits of atomic cells
+
+A wait ends when its predicate holds, and also when a *stop* it names is stopped: a query killed while it waits, a
+server shutting down. An atomic cell waits too, when its transitions notify:
+
+```
+stop killed;                                    // a query's cancellation (one StopSource per query in C++)
+stop shutdown;                                  // the server's (one for all)
+cell sync_state guarded by state_mutex {
+    var generation: u64 = 0;
+    transition synced() notifies all { generation = generation + 1; }
+    wait progressed(seen: u64) until generation != seen unless killed, shutdown;
+}
+cell watch {                                    // no mutex: an atomic word with a condition variable
+    var fired: u8 = 0;
+    transition fire() notifies all { fired = 1; }
+    wait changed(seen: u8) until fired != seen unless shutdown;
+}
+proc query { lock g = state_mutex { let ok: bool = sync_state.wait_progressed(seen); .. } }
+proc killer { killed.stop(); }
+```
+
+- `stop S;` is a flag that `S.stop();` sets for good; `S.stopped()` reads it in code and claims. `unless S, ..` on a
+  wait makes `S.stop()` end it: the call is then `let ok: bool = CELL.wait_W(..) [for D];`, `ok` is the predicate
+  as the wait ends (`false`: a stop, or the deadline, ended it), and a call that drops the outcome is refused, so
+  the model handles the cancelled case. A call `for D` is the deadline wait of C++'s `wait_until`.
+- **Lowering.** `S.stop();` is, for each cell with a wait `unless S`, `lock .. = L { store __stop_S = true; }
+  notify_all CELL;`, where `L` is the lock the cell's waits release (its `guarded by` mutex, or an atomic cell's
+  leaf lock): so a waiter that checked the flag under `L` is asleep, registered, when the notify comes. The wait's
+  condition is `PRED || __stop_S ..`. `S.stop()` under `L` itself is refused (it would wait for itself). An
+  atomic cell with a wait or a `notifies` has `condvar CELL`, and a wait is `lock .. = __cell_CELL_lock { wait ..; }`
+  (its leaf lock is then level 1, above `__host`, so one may not be held across it under a lock of level 1).
+- **The claims they bring.** Each cell with a condition variable has `CELL_lost_wakeup`: no thread sleeps on it for
+  ever while its condition, the predicate or a stop it names, holds. So "a stop wakes every waiter that names
+  it" and "a transition that notifies wakes its waiters" are the one invariant, checked by `danger check` on every
+  schedule and proved by `danger prove` with a lemma of the shape `!(CELL.sleeping(waiter) && stopper.done())`
+  (`tests/fixtures/host_emit/stop_proved.dg`, a guarded cell's wait that a kill ends, and `watch_proved.dg`, an
+  atomic cell's that a shutdown ends, for every length of run; `deadlock` is proved there too). A wait that two
+  things can end (a stop and a notify, or two stops) is checked, not yet proved: the lemma for each is not
+  inductive across the other's notify (FEATURE_REQUESTS.md). `CELL.sleeping(P)`, `CELL.timed(P)` and
+  `CELL.waiters()` are the condition variable's, in a claim. A wait that names no stop and whose predicate never
+  comes sleeps for ever: `deadlock` (`stops.dg`'s `deaf`), which `danger prove` settles by the lock ranks when every
+  wait is for a lock. A transition that changes what a wait reads and does not say `notifies` is a lost wakeup.
+- **C++.** `danger::host::StopSource<Stop::S, Host>` (`DANGER_STOP_S(Host)`): `stop()` sets the flag, then wakes
+  each wait registered on it; a wait registers at its start and checks the flag under its cell's wake mutex
+  before each sleep, so no stop is missed, and a stop before the wait ends it at once. A wait `unless S` takes its
+  stops after the held mutex, in the model's order, as `StopSource<Stop::S, Host> &`: passing another stop does
+  not compile. `[[nodiscard]] bool wait_W(held, stops.., cells.., args)` and `wait_W_until(held, deadline,
+  stops.., cells.., args)` return whether the predicate held; a wait with no stop and no deadline is `void`. An
+  atomic cell's members take no mutex. Every wait sleeps on the cell's `detail::Waker` (a leaf `std::mutex` and a
+  `std::condition_variable`), checks its predicate and stops under it, and lets the held mutex go only while it
+  sleeps; a `notifies` transition takes the wake mutex after its change. The locks a thread may take meanwhile
+  are ordered held mutex, then a stop's registry, then the wake mutex, and nothing waits while it holds the
+  wake mutex, so the waits add no deadlock to the model's locks.
+- **Refusals.** A wait with no deadline, under a leveled lock of the locks header other than the one it releases,
+  calls `Host::unguarded(Cell)` and aborts (the model refuses it: it may not end); an atomic cell checks it when the
+  header has `--locks-include`. Dropping a stoppable wait's outcome is `-Wunused-result`, a guarded wait without its
+  mutex is `-Wthread-safety`.
+- **Trace hooks.** A Host may declare any of `static void waiting(Wait, const void * cell) noexcept` (before each
+  sleep, under the wake mutex: take no lock of the model), `woke(Wait, const void * cell, Woke how)` (as it
+  returns: `ready`, `timed_out` or `stopped`), `notified(Cell, const void * cell)` and `stopped(Stop, const void *
+  source)` (the first `stop()`); one it does not declare is not called. `wait_names` (`"sync_state.progressed"`),
+  `stop_names` and `woke_names` are the strings a trace writes.
+
+**Cost** (not measured): a wait that finds its predicate true takes the wake mutex once; a notify takes it once
+more than `notify_all` alone; a stop walks its registered waits under its registry's mutex.
+
 ## 3. Task and job lifetimes
 
 A job must never outlive what it captures. The model says what each captures and when each captured thing goes away:
@@ -166,6 +233,8 @@ explored over the model's values only. What the prover needs for them:
 | A guarded cell is used under its lock | The compiler checks the `lock` block | `-Wthread-safety` at compile time; `Held` at run time (`Host::unguarded`) |
 | A wait's predicate is the model's | The wait statement is the cell's | The predicate is emitted; the caller passes none |
 | A change notifies | `notifies` is part of the transition | The emitted transition notifies |
+| A stop wakes every waiter that names it | `CELL_lost_wakeup`, whose condition has the stop | The wait checks its stops under the wake mutex; `stop()` wakes every registered wait |
+| A stoppable wait's outcome is handled | A call without `let ok` is refused | `[[nodiscard]]` |
 | No task or job outlives what it captures | `T_within_A` invariants | `Anchor` refuses a destruction with users left |
 | Shutdown, DROP and watches make progress | Liveness proved for every length of run | Follows from the above: the C++ is the model's transitions |
 
@@ -176,6 +245,9 @@ explored over the model's values only. What the prover needs for them:
 - A cell wider than 64 bits is several words in the model, stored one after another by a transition; a claim, or a
   reader of two vars in different words, can see some of the words changed, which the C++ (one struct under a mutex)
   never shows. That adds runs and removes none, so what is proved holds; keep a cell within 64 bits where you can.
+- A stop is one flag in the model: a per-query `StopSource` of C++ is `stop S;` of the query's model, and a model of
+  many queries, each killed on its own, needs a stop per query. `S.stop()` notifies every cell with a wait `unless
+  S`, so it may wake waiters that do not name it; they check again and sleep, as on a spurious wakeup.
 - The emitted predicate of a wait reads only the cell's vars, its arguments and atomic cells. Data that a lock
   protects but no cell holds stays hand-written, and so does the predicate that reads it.
 - A transition or wait of a guarded cell in a `callback` body is refused even when the callback is fired inline

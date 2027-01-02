@@ -1280,6 +1280,17 @@ public:
         "
     static std::size_t depth() noexcept { return stack().size; }
 
+    /// The first held lock with a level, other than the one at `identity`, or nullptr: a wait with no deadline, which
+    /// may not end, is not under it (danger host's waits).
+    static const Entry * leveled_besides(const void * identity) noexcept
+    {
+        const Stack & s = stack();
+        for (std::size_t i = 0; i < s.size; ++i)
+            if (s.entries[i].identity != identity && lock_levels[static_cast<std::uint32_t>(s.entries[i].lock)] != UINT32_MAX)
+                return &s.entries[i];
+        return nullptr;
+    }
+
     /// Whether this thread holds the lock at `identity` through this header.
     static bool holds(const void * identity) noexcept
     {

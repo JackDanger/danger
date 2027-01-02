@@ -159,6 +159,269 @@ fn a_wait_takes_only_the_cells_it_reads_and_anchor_is_declared_without_anchors()
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+#[test]
+fn a_stop_ends_the_waits_that_name_it_and_a_wait_that_names_none_sleeps_for_ever() {
+    let file = fixture("stops.dg");
+    let (code, out, err) = run(&["test", file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!((out.clone() + &err).contains("4 matched, 0 failed"), "{out}{err}");
+    // An atomic cell's wait is woken by the transitions that notify it; one that does not leaves it asleep.
+    let watch = "cell watch { var fired: u8 = 0; transition fire() notifies all { fired = 1; } wait changed(seen: u8) until fired != seen; }\nproc watcher { watch.wait_changed(0); }\nproc firer { watch.fire(); }\n";
+    let file = scratch("watch.dg", watch);
+    let (code, out, err) = run(&["check", file.to_str().unwrap(), "--brief"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let file = scratch("watch_silent.dg", &watch.replace(" notifies all", ""));
+    let (code, out, err) = run(&["check", file.to_str().unwrap(), "--brief"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("watch_lost_wakeup"), "{out}");
+    // A deadline ends a wait with `false`, and a stop that comes first ends it too.
+    let timed = "clock;\nstop killed;\ncell watch { var fired: u8 = 0; transition fire() notifies all { fired = 1; } wait changed(seen: u8) until fired != seen unless killed; }\nproc watcher { let ok: bool = watch.wait_changed(0) for 2; assert!(!ok); }\n";
+    let file = scratch("watch_timed.dg", timed);
+    let (code, out, err) = run(&["check", file.to_str().unwrap(), "--brief"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let file = scratch("watch_fired.dg", &format!("{timed}proc firer {{ watch.fire(); }}\n"));
+    let (code, out, err) = run(&["check", file.to_str().unwrap(), "--brief"]);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(out.contains("panic"), "{out}");
+}
+
+#[test]
+fn prove_proves_a_stop_leaves_no_waiter_asleep_for_runs_of_every_length() {
+    for (name, claim) in [("stop_proved", "sync_state_lost_wakeup"), ("watch_proved", "watch_lost_wakeup")] {
+        let file = scratch(&format!("{name}.dg"), &std::fs::read_to_string(fixture(&format!("{name}.dg"))).unwrap());
+        std::fs::write(file.with_extension("proof"), std::fs::read_to_string(fixture(&format!("{name}.proof"))).unwrap()).unwrap();
+        let (code, out, err) = run(&["prove", file.to_str().unwrap()]);
+        assert_eq!(code, 0, "{out}{err}");
+        for said in [format!("invariant `{claim}`: proved for runs of every length"), "`deadlock`: proved for runs of every length".to_string()] {
+            assert!(out.contains(&said), "{said} in {out}");
+        }
+    }
+}
+
+#[test]
+fn the_lowering_refuses_a_stoppable_wait_whose_outcome_is_dropped() {
+    let base = "shared m: Mutex<bool> level 5 = false;\nstop killed;\ncell c guarded by m { var n: u64 = 0; transition bump() notifies all { n = n + 1; } wait moved(seen: u64) until n != seen unless killed; }\n";
+    for (body, said) in [
+        ("proc p { let s: u64 = 0; lock g = m { c.wait_moved(s); } }", "its outcome is a `bool` the code must handle"),
+        ("proc p { lock g = m { killed.stop(); } }", "call it outside the `lock .. = m` block"),
+        ("proc p { killed.stop(); }\ninvariant i: killed.stop();", "a stop has `killed.stop();`"),
+        ("cell d guarded by m { var n: u64 = 0; wait w() until n != 0 unless nope; }\nproc p { }", "there is no `stop nope;`"),
+        ("cell d guarded by m { var n: u64 = 0; wait w(killed: u64) until n != killed unless killed; }\nproc p { }", "has the name of a stop"),
+        ("cell d { var a: u64 = 0; var b: u64 = 0; wait w() until a != b; }\nproc p { }", "only when its vars fit in 64 bits"),
+        ("cell d { var a: u64 = 0; var b: u64 = 0; transition t() notifies all { a = 1; } }\nproc p { }", "only when its vars fit in 64 bits"),
+        ("stop c;\nproc p { }", "names two cells, anchors or stops"),
+    ] {
+        let file = scratch("stop_refused.dg", &format!("{base}{body}\n"));
+        let (code, out, err) = run(&["check", file.to_str().unwrap()]);
+        assert_ne!(code, 0, "{body}: {out}{err}");
+        assert!(err.contains(said) || out.contains(said), "{body}: {said} in {out}{err}");
+    }
+}
+
+#[test]
+fn the_header_ends_a_killed_a_shut_down_and_a_timed_out_wait_and_refuses_one_whose_outcome_is_dropped() {
+    let file = fixture("stops.dg");
+    let (code, locks, err) = run(&["locks", file.to_str().unwrap(), "--header", "-", "--guards"]);
+    assert_eq!(code, 0, "{err}");
+    let locks_h = scratch("StopsLocks.h", &locks);
+    let (code, header, err) = run(&["host", file.to_str().unwrap(), "--header", "-", "--locks-include", locks_h.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    for said in [
+        "enum class Stop : std::uint32_t { killed = 0, shutdown = 1 };",
+        "enum class Wait : std::uint32_t { sync_state_progressed = 0, sync_state_progressed_only = 1, watch_changed = 2 };",
+        "enum class Woke : std::uint8_t { ready = 0, timed_out = 1, stopped = 2 };",
+        "[[nodiscard]] bool wait_progressed(Mutex & held, StopSource<Stop::killed, Host> & killed, StopSource<Stop::shutdown, Host> & shutdown, std::uint64_t seen) DANGER_HOST_REQUIRES(held)",
+        "void wait_progressed_only(Mutex & held, std::uint64_t seen) DANGER_HOST_REQUIRES(held)",
+        "[[nodiscard]] bool wait_changed(StopSource<Stop::shutdown, Host> & shutdown, std::uint8_t seen)",
+        "[[nodiscard]] bool wait_changed_until(const std::chrono::time_point<Clock, Duration> & deadline, StopSource<Stop::shutdown, Host> & shutdown, std::uint8_t seen)",
+        "#define DANGER_STOP_shutdown(Host) ::danger::host::StopSource<::danger::host::Stop::shutdown, Host> shutdown",
+    ] {
+        assert!(header.contains(said), "{said} in {header}");
+    }
+    let Some(clang) = clang() else { return };
+    let h = scratch("StopsCells.h", &header);
+    let cpp = scratch("stops.cpp", &STOPS_CPP.replace("CELLS_H", &h.display().to_string()));
+    let exe = cpp.with_extension("out");
+    let compile = |define: Option<&str>| {
+        let mut c = std::process::Command::new(clang);
+        c.args(FLAGS).arg("-pthread").arg(&cpp);
+        match define {
+            Some(d) => c.args([d, "-fsyntax-only"]),
+            None => c.arg("-O2").arg("-o").arg(&exe),
+        };
+        let o = c.output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (ok, text) = compile(None);
+    assert!(ok, "{text}");
+    // At run time: a kill ends the query's wait, a stop before the wait ends it at once, a deadline and a
+    // notify end theirs, an untimed wait under a leveled lock is refused, and a shutdown ends every wait
+    // that names it, of both cells, once; the trace hooks see each wait and stop.
+    let o = std::process::Command::new(&exe).output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}");
+    for said in [
+        "stopped killed\nwoke sync_state.progressed stopped\nkilled query: false",
+        "stopped before: false",
+        "woke sync_state.progressed timed_out\ndeadline: false",
+        "woke watch.changed ready\nfired: true",
+        "unguarded watch",
+        "shutdown ended 4 of 4, stops 3, slept 1, notifies 1",
+    ] {
+        assert!(out.contains(said), "{said} in {out}");
+    }
+    // At compile time: the outcome of a stoppable wait is used, its stops are the model's, and its mutex is held.
+    let (ok, text) = compile(Some("-DBAD_DISCARD"));
+    assert!(!ok && text.contains("ignoring return value of function declared with 'nodiscard' attribute"), "{text}");
+    let (ok, text) = compile(Some("-DBAD_STOP"));
+    assert!(!ok && text.contains("cannot bind to a value of unrelated type 'StopSource<::danger::host::Stop::shutdown"), "{text}");
+    let (ok, text) = compile(Some("-DBAD_LOCK"));
+    assert!(!ok && text.contains("calling function 'wait_progressed' requires holding mutex 's.state_mutex' exclusively"), "{text}");
+}
+
+/// A host of `stops.dg`: a Host with every trace hook of the waits, a query killed while it waits, a deadline,
+/// an atomic cell's notify, and a shutdown of four waiters.
+const STOPS_CPP: &str = r#"#include "CELLS_H"
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+namespace dh = danger::host;
+namespace dl = danger::locks;
+static std::atomic<int> sleeps{0};
+static std::atomic<int> stops{0};
+static std::atomic<int> notifies{0};
+struct Traced : dl::Untraced
+{
+    static void refused(dh::Transition) {}
+    static void unguarded(dh::Cell c) { throw std::logic_error(std::string("unguarded ") + dh::cell_names[static_cast<unsigned>(c)]); }
+    static void outlived(dh::Anchor, const char *) noexcept {}
+    static void waiting(dh::Wait, const void *) noexcept { sleeps.fetch_add(1); }
+    static void woke(dh::Wait w, const void *, dh::Woke how) noexcept
+    {
+        std::printf("woke %s %s\n", dh::wait_names[static_cast<unsigned>(w)], dh::woke_names[static_cast<unsigned>(how)]);
+        std::fflush(stdout);
+    }
+    static void stopped(dh::Stop s, const void *) noexcept
+    {
+        stops.fetch_add(1);
+        std::printf("stopped %s\n", dh::stop_names[static_cast<unsigned>(s)]);
+        std::fflush(stdout);
+    }
+    static void notified(dh::Cell, const void *) noexcept { notifies.fetch_add(1); }
+};
+using M = dl::mutex::state_mutex<Traced>;
+struct S
+{
+    DANGER_CELL_watch(Traced);
+    DANGER_MUTEX_state_mutex(Traced);
+    DANGER_CELL_sync_state(Traced, M);
+    DANGER_STOP_shutdown(Traced);
+};
+using Killed = dh::StopSource<dh::Stop::killed, Traced>;
+static void settle()
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+}
+int main()
+{
+    S s;
+    // A query killed while it waits returns false.
+    {
+        Killed killed;
+        bool got = true;
+        std::thread query([&]
+        {
+            dl::Guard g(s.state_mutex);
+            got = s.sync_state.wait_progressed(s.state_mutex, killed, s.shutdown, std::uint64_t{0});
+        });
+        settle();
+        killed.stop();
+        query.join();
+        std::printf("killed query: %s\n", got ? "true" : "false");
+    }
+    // A killed token ends a later wait at once.
+    {
+        Killed killed;
+        killed.stop();
+        dl::Guard g(s.state_mutex);
+        bool got = s.sync_state.wait_progressed(s.state_mutex, killed, s.shutdown, std::uint64_t{0});
+        std::printf("stopped before: %s\n", got ? "true" : "false");
+    }
+    // A deadline returns false, and a notify wakes the waiter with true.
+    {
+        Killed killed;
+        dl::Guard g(s.state_mutex);
+        bool got = s.sync_state.wait_progressed_until(s.state_mutex, std::chrono::steady_clock::now() + std::chrono::milliseconds(5), killed, s.shutdown, std::uint64_t{0});
+        std::printf("deadline: %s\n", got ? "true" : "false");
+    }
+    {
+        bool got = false;
+        std::thread watcher([&] { got = s.watch.wait_changed(s.shutdown, std::uint8_t{0}); });
+        settle();
+        s.watch.fire();
+        watcher.join();
+        std::printf("fired: %s\n", got ? "true" : "false");
+    }
+    // A wait with no deadline under a leveled lock it does not release is refused.
+    try
+    {
+        dl::Guard g(s.state_mutex);
+        bool got = s.watch.wait_changed(s.shutdown, std::uint8_t{1});
+        std::printf("not refused %d\n", got);
+    }
+    catch (const std::logic_error & e)
+    {
+        std::printf("%s\n", e.what());
+    }
+    // A shutdown wakes every waiter: of both cells, whatever their tokens.
+    {
+        std::atomic<int> ended{0};
+        std::vector<Killed> tokens(3);
+        std::vector<std::thread> waiters;
+        for (int k = 0; k < 3; ++k)
+            waiters.emplace_back([&, k]
+            {
+                dl::Guard g(s.state_mutex);
+                if (!s.sync_state.wait_progressed(s.state_mutex, tokens[static_cast<std::size_t>(k)], s.shutdown, std::uint64_t{0}))
+                    ended.fetch_add(1);
+            });
+        waiters.emplace_back([&] { if (!s.watch.wait_changed(s.shutdown, std::uint8_t{1})) ended.fetch_add(1); });
+        settle();
+        s.shutdown.stop();
+        s.shutdown.stop();
+        for (auto & t : waiters)
+            t.join();
+        std::printf("shutdown ended %d of 4, stops %d, slept %d, notifies %d\n", ended.load(), stops.load(), sleeps.load() >= 4 ? 1 : 0, notifies.load());
+    }
+#ifdef BAD_DISCARD
+    {
+        Killed killed;
+        dl::Guard g(s.state_mutex);
+        s.sync_state.wait_progressed(s.state_mutex, killed, s.shutdown, std::uint64_t{0});
+    }
+#endif
+#ifdef BAD_STOP
+    {
+        dl::Guard g(s.state_mutex);
+        bool got = s.sync_state.wait_progressed(s.state_mutex, s.shutdown, s.shutdown, std::uint64_t{0});
+        static_cast<void>(got);
+    }
+#endif
+#ifdef BAD_LOCK
+    {
+        Killed killed;
+        bool got = s.sync_state.wait_progressed(s.state_mutex, killed, s.shutdown, std::uint64_t{0});
+        static_cast<void>(got);
+    }
+#endif
+    return 0;
+}
+"#;
+
 /// A host of `waits.dg`: its Host declares `outlived(Anchor, ..)` though the model has no anchor.
 const WAITS_CPP: &str = r#"#include "CELLS_H"
 namespace dh = danger::host;

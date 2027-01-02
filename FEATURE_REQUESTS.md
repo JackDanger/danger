@@ -399,14 +399,18 @@ agents now do by hand.
   requirement (`danger coverage --requirements`), but a `claim NAME over PLAN` of `danger plan` cannot
   carry one, so a cost requirement (`R-P2`) shows as uncovered. Done when plan claims take `covers` and
   their gates' verdicts and serial plants count as the verdict and the caught variant.
-- **Every concurrency primitive a host needs, emitted.** `gated by CV` (`fecba9cd8`) gives a mutex
-  whose release wakes its waiters. It replaced the engine's 50 ms poll around a hand-written
-  `HostLockTrace::Mutex`, a poll that took 30% of a small insert's time. The emitted header still lacks
-  a deadline wait, a cancellation source that wakes a waiter (a query killed while it waits), a
-  shutdown that wakes every waiter, and a wait on a predicate over cells. So the C++ still writes
-  those by hand, outside the model. Done when `danger host --header` emits each of them, with the same
-  trace hooks and `Held` guards as a `Mutex`, and a model that uses them proves `lost_wakeup` and
-  deadlock freedom.
+- **Prove a wait that two things can end.** `stop S;`, `unless S` and the waits of atomic cells are emitted
+  (docs/host-emit.md), and `CELL_lost_wakeup` is proved with a lemma when one thing ends the wait
+  (`tests/fixtures/host_emit/stop_proved.dg`, `watch_proved.dg`). With a notify and a stop, or two stops, the
+  lemma `!(CELL.sleeping(w) && waker.done())` for each is not inductive across the other's notify (stuck at the
+  waiter's registration, `__host_wait`), so such a model (`stops.dg`) is checked, not proved. Done when the
+  prover finds the fact itself, or a lemma in the claims' words closes it, and `stops.dg` is proved.
+- **A stop per process.** A `stop` is one flag, so a model of two queries each killed on its own needs two
+  stops and two waits. Done when `stop killed[Q];` and `unless killed[i]` give each process of a set its own,
+  emitted as one `StopSource` type.
+- **A packed cell word is hard to prove.** A guarded cell of one `u64` var proves its lost wakeup in seconds; the
+  same with a `u8` and a `bool` packed in the word ran past 120 s (not measured on Batch). Done when the prover
+  reads a packed var's bits as cheaply as a whole word.
 - **An effect and its trace event are emitted together.** The engine declares each effect (an S3 DELETE,
   a Keeper multi) in the model, and its trace event again by hand in C++. A conformance check then
   reports an S3 delete that no plan names (`delete_unplanned`). Nobody can tell whether that is a real
