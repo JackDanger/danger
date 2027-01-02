@@ -1313,7 +1313,7 @@ fn a_lemma_names_what_the_arm_of_a_receive_bound() {
     let with = |claim: &str| format!("{ECHO}{claim}\n");
     let small = "invariant small: forall Told::Twice { n } in sent { n % 2 == 0 };";
     let dir = Dir::new("arm", &with(&format!("lemma kept: !{here} || server[0].n == server[0].last;\n{small}")));
-    dir.prove(&["--only", "kept"], 0);
+    dir.prove(&["--only", "kept"], 2);
     dir.write("m.dg", &with(&format!("lemma asked: !{here} || server[0].client < 2 && server[0].n as usize == server[0].client + 1;\n{small}")));
     let text = dir.run("prove", &["--only", "asked"]).1;
     assert!(!text.contains("the process local"), "{text}");

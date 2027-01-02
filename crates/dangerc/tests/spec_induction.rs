@@ -365,11 +365,11 @@ fn only_one_claim_is_proved_with_the_lemmas_it_assumes() {
     assert_eq!(code, 4, "a lemma is assumed only once a run has proved it: {text}");
     // F6.10: --only limits what is reported, not what is assumed. `le` proves with `same`
     // assumed at both ends of every step, and the run says so.
-    let text = dir.prove(&["--only", "le"], 0);
-    assert!(text.contains("`le` is proved"), "{text}");
+    let text = dir.prove(&["--only", "le"], 2);
+    assert!(text.contains("`le` is proved only given `same`"), "{text}");
     assert!(text.contains("the file's other 1 claim is assumed at both ends of every step: --only limits what is reported, not what is assumed"), "{text}");
-    let text = dir.prove(&["--only", "same"], 0);
-    assert!(text.contains("`same` is proved"), "{text}");
+    let text = dir.prove(&["--only", "same"], 2);
+    assert!(text.contains("`same` is proved only given `le`"), "{text}");
     // A claim proved under --only rests on claims the run assumed but did not prove, so it is not
     // recorded as proved on its own: the record fills from the whole file's proof.
     let (code, text) = dir.run("prove", &["--only", "le", "--assume", "same"]);
@@ -848,8 +848,8 @@ spec ScopedCases {
     let dir = Dir::new("scoped-cases", model);
     // F6.10: --only limits what is reported, not what is assumed. With `low_mode` assumed at both
     // ends of every step, the mode == 2 case has no state, and `small` proves.
-    let text = dir.prove(&["--cases", "--only", "small"], 0);
-    assert!(text.contains("`small` is proved"), "{text}");
+    let text = dir.prove(&["--cases", "--only", "small"], 2);
+    assert!(text.contains("`small` is proved only given `low_mode`"), "{text}");
     assert!(text.contains("the file's other 1 claim is assumed at both ends of every step"), "names what it rests on: {text}");
 
     // Without the lemma the same claim fails by cases, with the smallest counterexample: x = 5,

@@ -165,7 +165,7 @@ fn a_lemma_proved_without_the_variant_is_not_assumed_with_it() {
     // F6.10: a proof under --only rests on the claims it assumed, so it is not recorded on its
     // own; the record of proved claims fills from the whole file's proof.
     let (code, text) = dir.run("prove", "s.dg", &["--spec", "Life", "--only", "pos", "--fresh"]);
-    assert_eq!(code, 0, "{text}");
+    assert!(code == 2 && text.contains("`pos` is proved only given"), "{text}");
     let (code, text) = dir.run("prove", "s.dg", &["--spec", "Life", "--fresh"]);
     assert_eq!(code, 0, "{text}");
     for cases in [&[][..], &["--cases"]] {

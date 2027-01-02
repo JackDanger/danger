@@ -846,8 +846,9 @@ every state and input.
 
 `danger prove FILE.dg --only CLAIM` reports on `CLAIM` only, which may be a built-in claim such as `panic`,
 and gives it all the work of the run. The file's other claims are not proved: they are **assumed** at both
-ends of every step, and the output says how many. So `proved` here holds only if they hold too. It saves no
-proof file.
+ends of every step, and the output says how many. Once earlier runs of this very text have
+proved those, the claim is settled and the command exits with 0. Until then it says `CLAIM is proved only given`
+the others and exits with 2, since a false one could have carried it. It saves no proof file.
 
 `--assume LEMMA` (repeatable) takes a lemma that an earlier run proved as a hypothesis in every state and
 does not prove it again. A run of the whole file records what it proves. A run with `--only` records its

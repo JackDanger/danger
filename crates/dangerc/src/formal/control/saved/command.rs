@@ -657,7 +657,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
             out.contradicted_lemmas = super::super::contradicted_lemmas(&program, &request.variants, &out.findings);
         }
         ledger.record(&program, request, &out);
-        return Ok(narrowed(request, out));
+        return Ok(narrowed(request, out, &ledger.lacks()));
     }
     let second = request.solver.as_deref().map(Second::find).transpose()?;
     if second.is_some() {
@@ -714,7 +714,7 @@ fn answer(request: &Request, options: &str, settled: &mut Option<Settled>) -> Re
         out.contradicted_lemmas = super::super::contradicted_lemmas(&program, &request.variants, &out.findings);
     }
     ledger.record(&program, request, &out);
-    let mut out = narrowed(request, out);
+    let mut out = narrowed(request, out, &ledger.lacks());
     if let Some(second) = second.filter(|_| out.code == SETTLED) {
         agreed(&mut out, &second);
     }
@@ -1894,8 +1894,8 @@ fn proves(findings: &[Finding], claim: &str) -> bool {
 }
 
 /// `out` with only what it says of the claims that `--only` and `--assume` name, and its verdict
-/// theirs.
-fn narrowed(request: &Request, mut out: Answer) -> Answer {
+/// theirs. `lacks` has the claims that the proof assumed and no run has proved.
+fn narrowed(request: &Request, mut out: Answer, lacks: &[String]) -> Answer {
     if request.only.is_empty() {
         return out;
     }
@@ -1924,6 +1924,19 @@ fn narrowed(request: &Request, mut out: Answer) -> Answer {
         out.code = SETTLED;
         out.headline = format!("{listed} {} proved", if request.only.len() == 1 { "is" } else { "are" });
         out.next = None;
+        if !lacks.is_empty() {
+            let given = self::listed(lacks);
+            for f in out.findings.iter_mut().filter(|f| f.severity == Severity::Pass) {
+                f.message = format!("{}, given {given}", f.message);
+                if let Some(c) = &mut f.certificate {
+                    c.given.extend(lacks.iter().cloned());
+                }
+            }
+            out.code = UNDECIDED;
+            out.headline = format!("{listed} {} proved only given {given}, which no run of this file has proved", if request.only.len() == 1 { "is" } else { "are" });
+            out.open = request.only.iter().map(|claim| Open { claim: claim.clone(), given: lacks.to_vec(), why: format!("its proof assumes {given}") }).collect();
+            out.next = Some(again(&request.file, &request.variants));
+        }
     } else if out.code == SETTLED {
         out.code = UNDECIDED;
         out.headline = format!("{listed}: not proved");
@@ -1956,6 +1969,12 @@ impl Ledger {
         self.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.lines().map(str::to_owned).collect()).unwrap_or_default()
     }
 
+    /// The claims that `--only` assumes and that are not here.
+    fn lacks(&self) -> Vec<String> {
+        let all = self.read();
+        super::ONLY_GIVEN.get().into_iter().flatten().filter(|g| !all.contains(g)).cloned().collect()
+    }
+
     /// Adds each declared claim that `out` proves.
     fn record(&self, program: &Program, request: &Request, out: &Answer) {
         let Some(path) = &self.path else { return };
@@ -1966,11 +1985,8 @@ impl Ledger {
         // A claim proved with `--only` rests on the claims the flag assumed but this run did not
         // prove (F6.10); it joins the ledger only once they are there, so a later `--assume` never
         // takes an unproved assumption's word.
-        if !request.only.is_empty() {
-            let given = super::ONLY_GIVEN.get().cloned().unwrap_or_default();
-            if given.iter().any(|g| !all.iter().any(|n| n == g)) {
-                return;
-            }
+        if !request.only.is_empty() && !self.lacks().is_empty() {
+            return;
         }
         let declared = program.invariants.iter().chain(&program.lemmas).map(|c| c.name.as_str()).filter(|n| *n != ONLY_TRUE);
         let proved: Vec<&str> = declared
@@ -2071,7 +2087,7 @@ mod tests {
         let request = Request { only: vec!["a".into(), "b".into()], ..Request::default() };
         let pass = |name: &str| Finding::pass("m", "unbounded", None, format!("lemma `{name}`: proved for runs of every length"));
         let told = |findings: Vec<Finding>, code| {
-            let out = narrowed(&request, Answer { code, findings, headline: "the limit is spent".into(), ..Answer::default() });
+            let out = narrowed(&request, Answer { code, findings, headline: "the limit is spent".into(), ..Answer::default() }, &[]);
             (out.code, out.headline)
         };
         for code in [SETTLED, UNDECIDED] {
@@ -2080,6 +2096,9 @@ mod tests {
             assert_eq!(told(Vec::new(), code), (UNDECIDED, "`a` and `b`: not proved: the limit is spent".into()));
             let rests = Finding::pass("m", "induction", None, "`a`: proved, provided `b` holds".to_owned());
             assert_eq!(told(vec![rests], code).0, UNDECIDED);
+            let out = narrowed(&request, Answer { code, findings: vec![pass("a"), pass("b")], ..Answer::default() }, &["c".into()]);
+            assert_eq!((out.code, out.open.len()), (UNDECIDED, 2));
+            assert!(out.findings.iter().all(|f| f.message.ends_with("every length, given `c`")), "{:?}", out.findings);
         }
     }
 

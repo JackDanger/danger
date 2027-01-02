@@ -53,7 +53,8 @@ fn causes<'a>(json: &'a Json, out: &mut Vec<&'a str>) {
 pub(crate) fn of(json: &Json, code: i32) -> (&'static str, u8) {
     let code = number(json.get("exit_code")).map_or(code, |c| c as i32);
     match code {
-        0 => return ("pass", 0),
+        // `prove --check` says with 0 that the saved proof is current, which settles no open claim.
+        0 if json.get("status").str() != Some("undecided") => return ("pass", 0),
         1 => return ("violated", 1),
         4 => return ("invalid", 4),
         _ => {}
@@ -68,7 +69,7 @@ pub(crate) fn of(json: &Json, code: i32) -> (&'static str, u8) {
     }
     match code {
         3 => ("refused", 3),
-        2 => ("incomplete", 2),
+        0 | 2 => ("incomplete", 2),
         _ => ("invalid", 4),
     }
 }
