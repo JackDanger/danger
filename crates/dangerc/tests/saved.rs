@@ -3,11 +3,12 @@
 #[path = "support/start.rs"]
 mod start;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::Command;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 const PETERSON: &str = include_str!("../../../examples/peterson.dg");
 const TICKET: &str = "param N: usize = 8;
@@ -91,10 +92,7 @@ impl Dir {
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        for name in ["m.dg", "m.proof", "Cargo.toml"] {
-            let _ = fs::remove_file(self.0.join(name));
-        }
-        let _ = fs::remove_dir(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -588,17 +586,19 @@ fn the_proofs_beside_the_examples_are_current() {
                                 }
                             }
                         }
-                        let mut cmd = start::prover();
-                        cmd.arg("prove").arg(&model);
-                        if let Some(ref spec_name) = spec {
-                            cmd.arg("--spec").arg(spec_name);
-                        }
-                        let out = cmd.arg("--check").env("DANGER_PROVE_TRACE", "1").output().unwrap();
+                        let own;
+                        let check = if let Some(ref spec_name) = spec {
+                            let out = start::prover().arg("prove").arg(&model).args(["--spec", spec_name, "--check"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
+                            own = Check::of(&out);
+                            &own
+                        } else {
+                            check_of(model.file_stem().and_then(|s| s.to_str()).unwrap(), Trail::Kept)
+                        };
                         // A file says `open` of an answer that no search finds, so no check looks for it.
-                        let searches = String::from_utf8_lossy(&out.stderr).lines().any(|l| l.contains("attempt at an answer") && l.contains("spent its work limit"));
-                        if !out.status.success() || searches {
+                        let searches = check.trace.lines().any(|l| l.contains("attempt at an answer") && l.contains("spent its work limit"));
+                        if check.code != Some(0) || searches {
                             let spec_flag = spec.as_deref().map_or(String::new(), |s| format!(" --spec {s}"));
-                            bad.push(format!("run `danger prove {}{spec_flag}`\n{}", model.display(), String::from_utf8_lossy(&out.stdout)));
+                            bad.push(format!("run `danger prove {}{spec_flag}`\n{}", model.display(), check.said));
                         }
                     }
                 })
@@ -699,6 +699,48 @@ fn an_attempt_at_every_size_ends_at_the_first_claim_that_needs_one() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("invariant `fewer`: proved for runs of every length, only with N = 3"));
 }
 
+/// What one `danger prove --check` came to.
+struct Check {
+    code: Option<i32>,
+    said: String,
+    trace: String,
+}
+
+impl Check {
+    fn of(out: &std::process::Output) -> Check {
+        Check { code: out.status.code(), said: String::from_utf8_lossy(&out.stdout).into_owned(), trace: String::from_utf8_lossy(&out.stderr).into_owned() }
+    }
+
+    fn work(&self) -> u64 {
+        self.trace.lines().filter_map(attempted).sum()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Trail {
+    Kept,
+    /// The file ends where it would say what the questions need.
+    Cut,
+}
+
+/// A check of an example with the proof beside it, from an empty cache. It runs once for all tests that read it.
+fn check_of(model: &str, trail: Trail) -> &'static Check {
+    type Once = &'static OnceLock<Check>;
+    static ALL: Mutex<BTreeMap<(String, Trail), Once>> = Mutex::new(BTreeMap::new());
+    let once: Once = ALL.lock().unwrap_or_else(PoisonError::into_inner).entry((model.to_owned(), trail)).or_insert_with(|| Box::leak(Box::default()));
+    once.get_or_init(|| {
+        let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let read = |kind: &str| fs::read_to_string(examples.join(format!("{model}.{kind}"))).unwrap();
+        let (source, proof) = (read("dg"), read("proof"));
+        let dir = Dir::new(&format!("{model}-{trail:?}"), &source);
+        dir.write("m.proof", match trail {
+            Trail::Kept => &proof,
+            Trail::Cut => proof.split_once("// What the questions").unwrap().0,
+        });
+        Check::of(&start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_TARGET_DIR", dir.0.join("target")).env("DANGER_PROVE_TRACE", "1").output().unwrap())
+    })
+}
+
 /// The exit code of a check, what it prints and the work that it takes, which is the same on every machine.
 fn checked(name: &str, source: &str, proof: &str) -> (Option<i32>, String, u64) {
     let dir = Dir::new(name, source);
@@ -716,15 +758,11 @@ fn attempted(line: &str) -> Option<u64> {
 /// The trail names what the questions need, so a check need not find it again.
 #[test]
 fn a_trail_saves_a_check_half_of_its_work() {
-    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
     let work = |name: &str| -> (u64, u64) {
-        let (source, proof) = (read(&format!("{name}.dg")), read(&format!("{name}.proof")));
-        let (bare, _) = proof.split_once("trail {").unwrap();
-        let [with, without] = [("trail", proof.as_str()), ("no-trail", bare)].map(|(tag, proof)| {
-            let (code, said, work) = checked(&format!("{tag}-{name}"), &source, proof);
-            assert_eq!(code, Some(0), "{said}");
-            work
+        let [with, without] = [Trail::Kept, Trail::Cut].map(|trail| {
+            let check = check_of(name, trail);
+            assert_eq!(check.code, Some(0), "{}", check.said);
+            check.work()
         });
         (with, without)
     };
@@ -741,10 +779,8 @@ fn a_trail_saves_a_check_half_of_its_work() {
 /// With entries for costly questions only, it takes 39.
 #[test]
 fn a_check_of_paxos_asks_with_few_hypotheses() {
-    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let (code, said, work) = checked("few", &read("paxos.dg"), &read("paxos.proof"));
-    assert!(code == Some(0) && work < 30_000_000, "{work}\n{said}");
+    let check = check_of("paxos", Trail::Kept);
+    assert!(check.code == Some(0) && check.work() < 30_000_000, "{}\n{}", check.work(), check.said);
 }
 
 /// All hypotheses of a step are asked about at once, over integers. Where a few were found by trial, over words,
@@ -849,12 +885,7 @@ invariant one: forall a in 0..N { forall b in 0..N { a == b || !client[a].won ||
 /// queries of this program give up.
 #[test]
 fn a_check_seldom_tries_a_costly_way_that_gives_up() {
-    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let dir = Dir::new("ways", &read("termination.dg"));
-    dir.write("m.proof", &read("termination.proof"));
-    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_PROVE_TRACE", "1").output().unwrap();
-    let trace = String::from_utf8_lossy(&out.stderr);
+    let trace = &check_of("termination", Trail::Kept).trace;
     let limit = |line: &str| line.split_once(" rlimit ")?.1.split(':').next()?.parse::<u64>().ok();
     let costly: Vec<&str> = trace.lines().filter(|line| limit(line).is_some_and(|most| most >= 1_000_000)).collect();
     let gave_up = costly.iter().filter(|line| line.contains(": Unknown, ")).count();
@@ -884,13 +915,9 @@ fn a_check_does_not_ask_again_about_a_line_that_the_file_leaves_open() {
 /// The same of a program without messages, where each line that may overflow was asked about once for every step.
 #[test]
 fn a_check_of_the_queue_does_not_ask_again_about_open_lines() {
-    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let (source, proof) = (read("mpmc_queue.dg"), read("mpmc_queue.proof"));
-    let (bare, _) = proof.split_once("// What the questions").unwrap();
-    let (code, said, few) = checked("queue-trail", &source, &proof);
-    let (_, same, more) = checked("queue-bare", &source, bare);
-    assert!(code == Some(0) && said == same, "{said}\n{same}");
+    let [kept, cut] = [Trail::Kept, Trail::Cut].map(|trail| check_of("mpmc_queue", trail));
+    let (few, more) = (kept.work(), cut.work());
+    assert!(kept.code == Some(0) && kept.said == cut.said, "{}\n{}", kept.said, cut.said);
     assert!(few + 1_500_000 < more, "{few} {more}");
 }
 
@@ -925,12 +952,7 @@ fn a_check_of_paxos_does_not_look_up_what_it_was_just_told() {
     if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
         return;
     }
-    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let dir = Dir::new("told-once", &read("paxos.dg"));
-    dir.write("m.proof", &read("paxos.proof"));
-    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_TARGET_DIR", dir.0.join("target")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = &check_of("paxos", Trail::Kept).trace;
     let questions = stderr.lines().filter(|l| l.contains(": query ")).count();
     let known = stderr.lines().filter(|l| l.contains(": query ") && l.ends_with(", known")).count();
     assert!((1..1050).contains(&questions) && known < 50, "{questions} questions ({known} known)");
@@ -940,12 +962,7 @@ fn a_check_of_paxos_does_not_look_up_what_it_was_just_told() {
 /// that its proof holds, and a check built them twice only to see that its claims belong together.
 #[test]
 fn a_check_of_paxos_builds_the_steps_of_the_sizes_that_its_file_holds() {
-    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let dir = Dir::new("sizes-held", &read("paxos.dg"));
-    dir.write("m.proof", &read("paxos.proof"));
-    let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
+    let said = &check_of("paxos", Trail::Kept).trace;
     let made: Vec<usize> = said.lines().filter(|l| l.contains("step of ")).filter_map(|l| l.split_once(" new terms")?.0.rsplit(' ').next()?.parse().ok()).collect();
     assert!(!made.is_empty() && made.iter().sum::<usize>() < 20_000, "{made:?}");
 }
@@ -954,19 +971,14 @@ fn a_check_of_paxos_builds_the_steps_of_the_sizes_that_its_file_holds() {
 /// says which need all of them, so a check gets no counterexample to a claim that it goes on to prove.
 #[test]
 fn a_check_of_termination_starts_from_all_lemmas_where_one_needs_them() {
-    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let (source, proof) = (read("termination.dg"), read("termination.proof"));
-    let refuted = |name: &str, proof: &str| {
-        let dir = Dir::new(name, &source);
-        dir.write("m.proof", proof);
-        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
-        assert_eq!(out.status.code(), Some(0));
-        String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("of `token_held`") && l.contains(": Sat, ")).count()
+    let refuted = |trail: Trail| {
+        let check = check_of("termination", trail);
+        assert_eq!(check.code, Some(0));
+        check.trace.lines().filter(|l| l.contains("of `token_held`") && l.contains(": Sat, ")).count()
     };
-    assert_eq!(refuted("lemmas-told", &proof), 0);
+    assert_eq!(refuted(Trail::Kept), 0);
     // Without that, at each step that needs them, however many are asked about at a time.
-    assert!(refuted("lemmas-untold", proof.split_once("// What the questions").unwrap().0) >= 2);
+    assert!(refuted(Trail::Cut) >= 2);
 }
 
 /// The prover cannot read what the consumer does to a list, so no search shows that nothing panics. A search and a check
@@ -1014,20 +1026,14 @@ fn a_check_of_the_queue_does_not_ask_what_z3_gives_up_on() {
 /// names others for it costs a check work and nothing else.
 #[test]
 fn a_check_of_two_phase_commit_shows_from_few_facts_that_nobody_is_stuck() {
-    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
-    let (source, proof) = (read("two_phase_commit.dg"), read("two_phase_commit.proof"));
-    let large = |name: &str, proof: &str| {
-        let dir = Dir::new(name, &source);
-        dir.write("m.proof", proof);
-        let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
-        assert_eq!(out.status.code(), Some(0));
+    let large = |trail: Trail| {
+        let check = check_of("two_phase_commit", trail);
+        assert_eq!(check.code, Some(0));
         let size = |line: &str| line.split_once("query [query] ")?.1.split_once(" KB")?.0.parse::<u64>().ok();
-        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).lines().filter_map(size).filter(|kb| *kb > 500).count())
+        (&check.said, check.trace.lines().filter_map(size).filter(|kb| *kb > 500).count())
     };
-    let (bare, _) = proof.split_once("// What the questions").unwrap();
-    let (said, few) = large("stuck-trail", &proof);
-    let (same, more) = large("stuck-bare", bare);
+    let (said, few) = large(Trail::Kept);
+    let (same, more) = large(Trail::Cut);
     assert_eq!(said, same);
     assert!(few == 0 && more > 1, "{few} {more}");
 }
@@ -1040,17 +1046,19 @@ fn a_file_says_that_a_proof_needs_the_constraints() {
     let read = |name: &str| fs::read_to_string(examples.join(name)).unwrap();
     let (source, proof) = (read("mpmc_queue.dg"), read("mpmc_queue.proof"));
     assert!(proof.contains("given constraint;"), "{proof}");
+    let early = |trace: &str| trace.lines().filter(|l| l.contains("attempt") && l.contains("ends early")).count();
     let check = |name: &str, proof: &str| {
         let dir = Dir::new(name, &source);
         dir.write("m.proof", proof);
         // An attempt that ran out of work is not made twice with one cache.
         let out = start::prover().current_dir(&dir.0).args(["prove", "m.dg", "--check"]).env("DANGER_SHARED_DIR", dir.0.join("shared")).env("DANGER_PROVE_TRACE", "1").output().unwrap();
         assert_eq!(out.status.code(), Some(0));
-        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("attempt") && l.contains("ends early")).count())
+        (String::from_utf8_lossy(&out.stdout).into_owned(), early(&String::from_utf8_lossy(&out.stderr)))
     };
-    let (said, few) = check("constrained", &proof);
+    let kept = check_of("mpmc_queue", Trail::Kept);
+    let (said, few) = (&kept.said, early(&kept.trace));
     let (same, more) = check("tried-without", &proof.replace("    given constraint;\n", ""));
-    assert!(said == same && said.contains("where CAP >= 2"), "{said}\n{same}");
+    assert!(*said == same && said.contains("where CAP >= 2"), "{said}\n{same}");
     assert!(few == 0 && more > 1, "{few} {more}");
 
     let free = Dir::new("unconstrained", "param CAP: u32 = 4;\nmodel { constraint CAP >= 2; }\nshared x: u32 = 0;\nproc p { loop { store x = 1; store x = 0; } }\ninvariant low: x < 2;\n");
