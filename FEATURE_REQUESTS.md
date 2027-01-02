@@ -370,6 +370,11 @@ Where one does not hold yet, the gap is a request below.
   proves a proc set once with `assume`/`guarantee` and uses it by a summary, but only for `shared` scalar
   words: locks, channels, cells and arrays can't cross the boundary, and a component file may not use another
   component. Done when a lock or an array can be owned and components nest.
+- **Components for `spec` models.** A component is a set of `proc`s over `shared` scalars, so a `spec` whose
+  actions share one packed `var w: [u64; WN]` cannot split off a part. The SMT Engine model is one (spec Engine, WN =
+  1590); its record collector would be a component with `rec_collected` a `leads_to` guarantee, and
+  `recgc0_live` searches 179,372,521 states whole (389 s, 64 threads). Done when a spec's actions can form a
+  component that owns named index ranges (or fields) of a `var` array, with guarantees over them.
 - **Liveness through a component: what is left.** `guarantee NAME: P leads_to Q;` is checked in the
   component's file and taken of every run where it is used, by `danger check`, `test` and `audit`
   (docs/formal-induction.md#liveness-through-a-component). Still open: (1) `danger prove` of the larger
