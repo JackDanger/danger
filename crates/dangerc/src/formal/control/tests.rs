@@ -3336,7 +3336,7 @@ fn prover_settles_growable_slices_ranges_str_literals_and_small_int_methods() {
         "range_slices",
         "shared x: u64 = 0;\
          fn at(b: &[u8], i: usize) -> u8 { b[i] }\
-         proc p {\
+         fn sum() -> u64 {\
              let v: Vec<u8> = vec![9u8, 8, 7, 6, 5];\
              let full: &[u8] = &v[..];\
              let lead: u8 = at(&v[..2], 1);\
@@ -3347,8 +3347,9 @@ fn prover_settles_growable_slices_ranges_str_literals_and_small_int_methods() {
              w[1..2].copy_from_slice(&[2u8]);\
              let mut rest: Vec<u8> = vec![1u8, 2, 3, 4];\
              rest.truncate(2);\
-             store x = (lead + tail + pick + full[0] + w[1] + rest[1]) as u64;\
+             (lead + tail + pick + full[0] + w[1] + rest[1]) as u64\
          }\
+         proc p { store x = sum(); }\
          invariant ok: x == 0 || x == 33;",
     );
 
@@ -3514,10 +3515,13 @@ fn prover_reads_pointers_a_model_makes_from_its_own_places() {
     proves_one(
         "copy_within_overlap_safe",
         "shared x: u64 = 0;\
-         proc p {\
+         fn moved() -> u64 {\
              let mut v: Vec<u8> = vec![1u8, 2, 3, 4, 5];\
              v.copy_within(1..3, 0);\
-             store x = v[0] as u64 + v[2] as u64;\
+             v[0] as u64 + v[2] as u64\
+         }\
+         proc p {\
+             store x = moved();\
          }\
          invariant ok: x == 0 || x == 5;",
     );

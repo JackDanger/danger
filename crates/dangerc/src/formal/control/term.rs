@@ -737,6 +737,7 @@ impl Terms {
                     let (yes, no) = (self.expanded(args[1], index), self.expanded(args[2], index));
                     self.ite(args[0], yes, no)
                 }
+                Node::Lambda(bound, body) if !self.would_capture(body, bound, index) => self.specialize(body, bound, index),
                 _ => {
                     let Sort::Array(elem) = self.sort(at) else { unreachable!("select from a scalar") };
                     self.app("select", &[at, index], Sort::Scalar(elem))
@@ -745,6 +746,28 @@ impl Terms {
             self.picked.insert((at, index), t);
         }
         Some(self.expanded(array, index))
+    }
+
+    /// Whether a `lambda` inside `body` binds a name of `index`, which would mean something else there
+    /// once it stands in place of `bound`.
+    fn would_capture(&self, body: T, bound: T, index: T) -> bool {
+        let named = self.free(index);
+        if named.is_empty() {
+            return false;
+        }
+        let (mut seen, mut stack) = (Set::default(), vec![body]);
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t) {
+                continue;
+            }
+            match &self.nodes[t as usize].0 {
+                Node::Lambda(own, _) if *own != bound && named.contains(own) => return true,
+                Node::Lambda(_, body) | Node::Constant(body) => stack.push(*body),
+                Node::App(_, args) => stack.extend(args),
+                _ => {}
+            }
+        }
+        false
     }
 
     pub fn store(&mut self, array: T, index: T, value: T) -> T {
@@ -2161,6 +2184,63 @@ mod tests {
                 assert_eq!(terms.word(read, &mut memo, &mut pick), terms.word(plain, &mut memo, &mut pick), "seed {seed} at J={a} c={b}");
             }
         }
+    }
+
+    /// A slice of a slice, or a `Vec` that was extended, is a `lambda` over another.
+    #[test]
+    fn a_read_of_a_lambda_is_its_body_there() {
+        for seed in 1..300u64 {
+            let mut terms = Terms::default();
+            let mut dice = Dice(seed * 0x9e37_79b9);
+            let word = Sort::Scalar(Scalar::Bv(64));
+            let (j, c) = (terms.fresh("J", word), terms.fresh("c", word));
+            let (zero, one) = (terms.bv(64, 0), terms.bv(64, 1));
+            let mut arrays: Vec<T> = vec![terms.constant_array(zero), terms.constant_array(one)];
+            for _ in 0..8 {
+                let (one, two) = (arrays[dice.roll(arrays.len() as u64) as usize], arrays[dice.roll(arrays.len() as u64) as usize]);
+                let n = if dice.roll(3) == 0 { c } else { terms.bv(64, dice.roll(6)) };
+                let next = match dice.roll(4) {
+                    0 => terms.store(one, n, j),
+                    1 => {
+                        let less = terms.cmp("bvult", j, c);
+                        terms.ite(less, one, two)
+                    }
+                    shape => {
+                        let at = terms.bound(if dice.roll(2) == 0 { "at" } else { "k" }, word);
+                        let on = terms.bin("bvadd", at, n);
+                        let back = terms.bin("bvsub", at, n);
+                        let body = if shape == 2 {
+                            terms.select(one, on)
+                        } else {
+                            let (kept, added) = (terms.select(one, at), terms.select(two, back));
+                            let keeps = terms.cmp("bvult", at, n);
+                            terms.ite(keeps, kept, added)
+                        };
+                        terms.lambda(at, body)
+                    }
+                };
+                arrays.push(next);
+            }
+            for array in arrays {
+                let index = if dice.roll(2) == 0 { terms.bv(64, dice.roll(8)) } else { terms.bin("bvadd", j, c) };
+                let plain = terms.app("select", &[array, index], word);
+                let read = terms.select(array, index);
+                let mut memo = Memo::new(terms.len());
+                let mut pick = |_| panic!("every constant is given");
+                for (a, b) in [(0, 0), (3, 2), (7, 0), (2, 5), (9, 9)] {
+                    memo.clear();
+                    [(j, a), (c, b)].iter().for_each(|(t, v)| memo.put(*t, Value::Word(*v)));
+                    assert_eq!(terms.word(read, &mut memo, &mut pick), terms.word(plain, &mut memo, &mut pick), "seed {seed} at J={a} c={b}");
+                }
+            }
+        }
+        // What a `lambda` inside binds is not taken for the index of the same name.
+        let mut terms = Terms::default();
+        let word = Sort::Scalar(Scalar::Bv(64));
+        let (i, k) = (terms.bound("i", word), terms.bound("k", word));
+        let sum = terms.bin("bvadd", i, k);
+        let inner = terms.lambda(k, sum);
+        assert!(terms.would_capture(inner, i, k) && !terms.would_capture(inner, k, k));
     }
 
     /// A script declares no such constant, so Z3 refuses a whole question that asks for its value.
