@@ -782,6 +782,53 @@ impl<'w> Eval<'w> {
         out
     }
 
+    /// Runs what the program runs only where `cond` holds. Where it may write (`writes`), all that it
+    /// wrote stays as it was elsewhere.
+    pub(super) fn only_where(&mut self, cond: T, exact: bool, writes: bool, line: u32, run: impl FnOnce(&mut Self) -> Result<Val>) -> Result<Val> {
+        if !writes {
+            return self.under(cond, exact, run);
+        }
+        let before = (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.assumed, self.value.clone());
+        let out = self.under(cond, exact, run)?;
+        let after = (
+            std::mem::replace(&mut self.state, before.0),
+            std::mem::replace(&mut self.scopes, before.1),
+            std::mem::replace(&mut self.stop, before.2),
+            std::mem::replace(&mut self.skip, before.3),
+            std::mem::replace(&mut self.returned, before.4),
+            std::mem::replace(&mut self.assumed, before.5),
+            std::mem::replace(&mut self.value, before.6),
+        );
+        self.rejoin(cond, after, line)?;
+        Ok(out)
+    }
+
+    /// Runs `e` where its value is all that the proof follows: `e` is read more than once there, or in
+    /// another order than Rust's, or for one member that stands for all. It is refused if it changes
+    /// anything, which is seen by what it did and not by how it is written.
+    pub(super) fn still<X>(&mut self, e: &Expr, place: &str, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+        if !writes(e) {
+            return run(self);
+        }
+        let before = (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned);
+        let out = run(self)?;
+        if self.state != before.0 || self.scopes != before.1 || (self.stop, self.skip, self.returned) != (before.2, before.3, before.4) {
+            return refuse(e.line, format!("a change to a variable, or a jump, inside {place}: make it a statement of its own"));
+        }
+        Ok(out)
+    }
+
+    /// The same for the body of a closure that runs for some members and not for others, where a loop
+    /// taken to end may be one that no run enters.
+    fn still_body<X>(&mut self, e: &Expr, place: &str, run: impl FnOnce(&mut Self) -> Result<X>) -> Result<X> {
+        let assumed = self.assumed;
+        let out = self.still(e, place, run)?;
+        if self.assumed != assumed {
+            return refuse(e.line, format!("a loop inside {place} that may not end"));
+        }
+        Ok(out)
+    }
+
     /// Code that may do anything when `when` holds.
     pub fn unread(&mut self, when: T, line: u32) {
         self.site(when, line, Kind::Unread);
@@ -790,10 +837,13 @@ impl<'w> Eval<'w> {
     /// Evaluates the values that a message shows when `when` holds.
     fn shown(&mut self, values: &[Vec<Token>], when: T, line: u32) {
         for value in values {
+            let before = (self.state.clone(), self.scopes.clone(), self.stop, self.skip, self.returned, self.assumed);
             let named = value.len() > 2 && value[0].is_ident() && value[1].is("=");
             let _ = self.under(when, true, |s| {
                 let (sites, risks) = (s.sites.len(), s.risks.len());
-                if s.unsigned(|s| s.tokens(if named { &value[2..] } else { value }, line)).is_err() {
+                let text = if named { &value[2..] } else { value };
+                let read = known_expression(text, line).and_then(|e| s.still(&e, "a message", |s| s.unsigned(|s| s.tokens(text, line))));
+                if read.is_err() {
                     s.sites.truncate(sites);
                     s.risks.truncate(risks);
                     let yes = s.terms.bool(true);
@@ -801,6 +851,8 @@ impl<'w> Eval<'w> {
                 }
                 Ok(())
             });
+            // What a message does is no part of a run that goes on.
+            (self.state, self.scopes, self.stop, self.skip, self.returned, self.assumed) = before;
         }
     }
 
@@ -1589,7 +1641,7 @@ impl<'w> Eval<'w> {
             }
             ExprKind::Index(base, index) => {
                 let (name, mut steps) = self.place(base)?;
-                let index = self.expr(index)?;
+                let index = self.still(index, "an index", |s| s.expr(index))?;
                 steps.push(Step::Index(index));
                 Ok((name, steps))
             }
@@ -1915,12 +1967,18 @@ impl<'w> Eval<'w> {
             Val::Unit => within,
             other => self.int(other, 64, line)?,
         };
-        let one = self.terms.bv(64, 1);
-        let hi = if inclusive { self.terms.bin("bvadd", hi, one) } else { hi };
+        let hi = if inclusive {
+            let (one, last) = (self.terms.bv(64, 1), self.terms.bv(64, u64::MAX));
+            let ends = self.terms.eq(hi, last);
+            self.site(ends, line, Kind::Panic);
+            self.terms.bin("bvadd", hi, one)
+        } else {
+            hi
+        };
         let inside = self.terms.cmp("bvule", hi, within);
         self.require(inside, line);
-        let empty = self.terms.cmp("bvult", hi, lo);
-        self.require(empty, line);
+        let ordered = self.terms.cmp("bvule", lo, hi);
+        self.require(ordered, line);
         Ok((lo, hi))
     }
 
@@ -1931,6 +1989,9 @@ impl<'w> Eval<'w> {
             Val::Slice { elem, len, words } | Val::Words { elem, len, words } => (elem, len, words),
             _ => return refuse(line, "a slice index on these values"),
         };
+        if matches!(elem, Ty::Array(..)) {
+            return refuse(line, "a range of a `Vec` of rows");
+        }
         let (lo, hi) = self.new_span(len, lo, hi, inclusive, line)?;
         let take = self.terms.bin("bvsub", hi, lo);
         let at = self.terms.bound("slice_ranged", Sort::Scalar(Scalar::Bv(64)));
@@ -2062,7 +2123,8 @@ impl<'w> Eval<'w> {
                 let w = self.terms.width(t);
                 let n = if matches!(op, "<<" | ">>") {
                     self.amount(need, line)?;
-                    self.terms.bv(w, n.clamp(0, i128::from(w)) as u64)
+                    // No amount below zero is a shift, and neither is the width.
+                    self.terms.bv(w, if (0..i128::from(w)).contains(&n) { n as u64 } else { u64::from(w) })
                 } else {
                     self.literal(n, need, w, signed, line)?
                 };
@@ -3032,7 +3094,7 @@ impl<'w> Eval<'w> {
                 if self.hazy == hazy && self.terms.as_bool(runs) == Some(false) {
                     return Ok(Val::Bool(a));
                 }
-                let b = self.under(runs, self.hazy == hazy, |s| s.expr(b))?;
+                let b = self.only_where(runs, self.hazy == hazy, writes(b), line, |s| s.expr(b))?;
                 let b = self.truth(b, line)?;
                 Ok(Val::Bool(if op == "&&" { self.terms.and(&[a, b]) } else { self.terms.or(&[a, b]) }))
             }
@@ -3157,10 +3219,10 @@ impl<'w> Eval<'w> {
             ExprKind::Index(base, index) => {
                 let base = self.used(base)?;
                 if matches!(&*index.kind, ExprKind::Range(..)) {
-                    let range = self.expr(index)?;
+                    let range = self.still(index, "an index", |s| s.expr(index))?;
                     return self.index(base, range, line);
                 }
-                let index = self.unsigned(|s| s.typed(index, &Ty::Int(64, false)))?;
+                let index = self.still(index, "an index", |s| s.unsigned(|s| s.typed(index, &Ty::Int(64, false))))?;
                 self.index(base, index, line)
             }
             ExprKind::If(cond, then, otherwise) => self.conditional(cond, then, otherwise.as_ref(), None, line),
@@ -3197,9 +3259,10 @@ impl<'w> Eval<'w> {
                 let (ty, k) = self.variant(name).unwrap();
                 let world = self.world;
                 let mut values = Vec::new();
+                let in_order = fields.iter().map(|(n, _)| n).eq(world.enums[&ty][k].1.iter().map(|(n, _)| n));
                 for (f, ty) in &world.enums[&ty][k].1 {
                     let Some((_, e)) = fields.iter().find(|(n, _)| n == f) else { return refuse(line, format!("a `{name}` without its `{f}`")) };
-                    values.push(self.typed(e, ty)?);
+                    values.push(if in_order { self.typed(e, ty)? } else { self.still(e, "fields in another order than they are declared in", |s| s.typed(e, ty))? });
                 }
                 self.enumerated(&ty, k, values, line)
             }
@@ -3345,8 +3408,10 @@ impl<'w> Eval<'w> {
             return Ok((a, b));
         }
         if slides(x) || slides(y) {
-            let b = if loose(y) { self.beside(y, None, free)? } else { self.used(y)? };
-            let a = self.beside(x, Some(&b), free)?;
+            // The right side says the type of the left, and is read first.
+            let of = "an operand beside a literal without a type";
+            let b = self.still(y, of, |s| if loose(y) { s.beside(y, None, free) } else { s.used(y) })?;
+            let a = self.still(x, of, |s| s.beside(x, Some(&b), free))?;
             return Ok((a, b));
         }
         Ok((self.used(x)?, self.used(y)?))
@@ -3423,13 +3488,19 @@ impl<'w> Eval<'w> {
             self.site(yes, line, Kind::Panic);
             return Ok(Val::Never);
         };
+        if let Some(apart) = apart(pattern, guard.as_ref(), line)? {
+            let arms: Vec<_> = apart.into_iter().map(|p| (p, guard.clone(), body.clone())).chain(arms[1..].iter().cloned()).collect();
+            return self.arms(on, &arms, ty, line);
+        }
         let mut bound = Vals::new();
         let mut fits = self.fits(pattern, on, &mut bound, line)?;
         if let Some(guard) = guard {
-            self.scopes.push(bound.clone());
-            let g = self.under(fits, true, |s| s.unsigned(|s| s.expr(guard)));
-            self.scopes.pop();
-            let g = g?;
+            let g = self.only_where(fits, true, writes(guard), line, |s| {
+                s.scopes.push(bound.clone());
+                let g = s.unsigned(|s| s.expr(guard));
+                s.scopes.pop();
+                g
+            })?;
             let g = self.truth(g, line)?;
             fits = self.terms.and(&[fits, g]);
         }
@@ -3507,7 +3578,18 @@ impl<'w> Eval<'w> {
             (Pattern::Int(n), v) => self.equal(v.clone(), Val::lit(*n), line)?,
             (Pattern::Bool(b), Val::Bool(t)) => if *b { *t } else { self.terms.not(*t) },
             (Pattern::Or(all), v) => {
-                let parts = all.iter().map(|p| self.fits(p, v, bound, line)).collect::<Result<Vec<_>>>()?;
+                let (mut parts, mut binds) = (Vec::new(), Vec::new());
+                for p in all {
+                    let mut own = Vals::new();
+                    parts.push(self.fits(p, v, &mut own, line)?);
+                    binds.push(own);
+                }
+                // The first alternative that fits gives the names their values.
+                let mut named = binds.pop().unwrap_or_default();
+                for (fits, own) in parts.iter().zip(binds).rev() {
+                    named = self.merge_map(*fits, own, named, line)?;
+                }
+                bound.extend(named);
                 self.terms.or(&parts)
             }
             (Pattern::Tuple(all), Val::Tuple(vs)) if all.len() == vs.len() => {
@@ -5214,6 +5296,9 @@ impl<'w> Eval<'w> {
         let Val::Slice { mut elem, len, words } = self.used(base)? else {
             return refuse(line, format!("the method `{name}`"));
         };
+        if matches!(elem, Ty::Array(..)) && name != "push" {
+            return refuse(line, format!("the method `{name}` of a `Vec` of rows"));
+        }
         match (name, args) {
             ("push", [item]) => {
                 if let Ty::Array(_, width) = &elem {
@@ -5223,14 +5308,16 @@ impl<'w> Eval<'w> {
                     let Val::Words { words: row_words, .. } = row else {
                         return refuse(line, "a row that is not a whole row");
                     };
+                    // The length counts rows, and the words of row `k` start at `k` times the width.
                     let count = self.row_width(width, line)?;
-                    let one_row = self.terms.bv(64, count);
-                    let added = self.terms.bin("bvadd", len, one_row);
-                    let overflow = self.terms.cmp("bvule", added, len);
+                    let (one, one_row, most) = (self.terms.bv(64, 1), self.terms.bv(64, count), self.terms.bv(64, u64::MAX / count - 1));
+                    let added = self.terms.bin("bvadd", len, one);
+                    let overflow = self.terms.cmp("bvult", most, len);
                     self.site(overflow, line, Kind::Overflow);
+                    let start = self.terms.bin("bvmul", len, one_row);
                     let at = self.terms.bound("row", Sort::Scalar(Scalar::Bv(64)));
-                    let kept = self.terms.cmp("bvult", at, len);
-                    let behind = self.terms.bin("bvsub", at, len);
+                    let kept = self.terms.cmp("bvult", at, start);
+                    let behind = self.terms.bin("bvsub", at, start);
                     let stayed = self.terms.select(words, at);
                     let given = self.terms.select(row_words, behind);
                     let both = self.terms.ite(kept, stayed, given);
@@ -5541,14 +5628,17 @@ impl<'w> Eval<'w> {
                 Ok(Val::Bool(self.terms.eq(len, zero)))
             }
             (Val::Array(parts), "is_empty", []) => Ok(Val::Bool(self.terms.bool(parts.is_empty()))),
-            (domain, "all" | "any", [f]) => match &*f.kind {
+            (Val::Range(..), "all" | "any", _) if matches!(&*base.kind, ExprKind::Name(_) | ExprKind::Field(..)) => {
+                refuse(line, format!("`.{name}(..)` of a range that has a name, which it moves on: write the range there"))
+            }
+            (domain, "all" | "any", [f]) => self.still_body(f, "the closure of `all` or `any`", |s| match &*f.kind {
                 ExprKind::Closure(var, body) if !matches!(domain, Val::Set { .. } | Val::Seq(_) | Val::Array(_)) => {
-                    self.quantified(domain, name == "all", var, body, line)
+                    s.quantified(domain, name == "all", var, body, line)
                 }
-                ExprKind::Closure(var, body) => self.over(domain, name == "all", &Pattern::Bind(var.clone()), body, line),
-                ExprKind::Lambda(pattern, body) => self.over(domain, name == "all", pattern, body, line),
+                ExprKind::Closure(var, body) => s.over(domain, name == "all", &Pattern::Bind(var.clone()), body, line),
+                ExprKind::Lambda(pattern, body) => s.over(domain, name == "all", pattern, body, line),
                 _ => refuse(line, format!("`.{name}(..)` without a closure")),
-            },
+            }),
             (Val::Result { ok, .. }, "is_ok", []) => Ok(Val::Bool(ok)),
             (Val::Result { ok, .. }, "is_err", []) => Ok(Val::Bool(self.terms.not(ok))),
             (Val::Option { some, .. }, "is_some", []) => Ok(Val::Bool(some)),
@@ -5624,13 +5714,17 @@ impl<'w> Eval<'w> {
                 let lo = self.int(lo, w, line)?;
                 let hi = self.typed(hi, &Ty::Int(w, signed))?;
                 let hi = self.int(hi, w, line)?;
+                let less = if signed { "bvslt" } else { "bvult" };
                 // The order of the edges is checked where rustc panics on it.
-                let swapped = self.terms.cmp("bvult", hi, lo);
+                let swapped = self.terms.cmp(less, hi, lo);
                 self.site(swapped, line, Kind::Panic);
-                let under = self.terms.cmp("bvult", t, lo);
-                let over = self.terms.cmp("bvult", hi, t);
+                let under = self.terms.cmp(less, t, lo);
+                let over = self.terms.cmp(less, hi, t);
                 let below_hi = self.terms.ite(over, hi, t);
                 Ok(Val::Int { signed, t: self.terms.ite(under, lo, below_hi) })
+            }
+            (Val::Option { .. } | Val::Result { .. }, "expect", [text]) if !matches!(&*text.kind, ExprKind::Text(_) | ExprKind::Name(_)) => {
+                refuse(line, "an `expect` whose message is more than a text")
             }
             (Val::Option { some, inner }, "unwrap" | "expect", _) => {
                 self.require(some, line);
@@ -6504,13 +6598,18 @@ impl<'w> Eval<'w> {
         let parsed = expression(&text, line)?;
         let ExprKind::Match(_, parsed) = *parsed.kind else { unreachable!() };
         let (pattern, guard, _) = &parsed[0];
+        if apart(pattern, guard.as_ref(), line)?.is_some() {
+            return refuse(line, "a guard after alternatives: write an arm for each one");
+        }
         let mut bound = Vals::new();
         let mut fits = self.fits(pattern, on, &mut bound, line)?;
         if let Some(guard) = guard {
-            self.scopes.push(bound.clone());
-            let g = self.under(fits, true, |s| s.expr(guard));
-            self.scopes.pop();
-            let g = g?;
+            let g = self.only_where(fits, true, writes(guard), line, |s| {
+                s.scopes.push(bound.clone());
+                let g = s.expr(guard);
+                s.scopes.pop();
+                g
+            })?;
             let g = self.truth(g, line)?;
             fits = self.terms.and(&[fits, g]);
         }
@@ -6560,6 +6659,41 @@ pub fn names(p: &Pattern, f: &mut dyn FnMut(&str)) {
     }
 }
 
+/// Rust tries the guard of an arm for each alternative of its pattern in turn. So where that can be
+/// told from one try, the alternatives are returned, to be arms of their own.
+pub(super) fn apart(pattern: &Pattern, guard: Option<&Expr>, line: u32) -> Result<Option<Vec<Pattern>>> {
+    fn inside(p: &Pattern) -> bool {
+        match p {
+            Pattern::Or(_) => true,
+            Pattern::Tuple(all) => all.iter().any(inside),
+            Pattern::Path(_, fields) => fields.iter().any(|(_, p)| inside(p)),
+            Pattern::Variant(_, Some(p)) => inside(p),
+            _ => false,
+        }
+    }
+    let mut binds = false;
+    names(pattern, &mut |_| binds = true);
+    match (pattern, guard) {
+        (_, None) => Ok(None),
+        (_, Some(guard)) if !binds && !writes(guard) => Ok(None),
+        (Pattern::Or(all), _) if !all.iter().any(inside) => Ok(Some(all.clone())),
+        (p, _) if inside(p) => refuse(line, "a guard after a pattern with `|` inside it: write an arm for each alternative"),
+        _ => Ok(None),
+    }
+}
+
+/// Whether evaluating `e` may change anything, or leave the code around it.
+pub(super) fn writes(e: &Expr) -> bool {
+    let mut found = false;
+    visit(e, &mut |e| {
+        found |= matches!(
+            &*e.kind,
+            ExprKind::Assign(..) | ExprKind::Call(..) | ExprKind::Method(..) | ExprKind::Macro(..) | ExprKind::Return(_) | ExprKind::Break | ExprKind::Continue | ExprKind::Unary(MUTABLY, _)
+        );
+    });
+    found
+}
+
 pub(super) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     let block = |b: &Block, f: &mut dyn FnMut(&Expr)| {
@@ -6594,9 +6728,19 @@ pub(super) fn visit(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         ExprKind::Block(b) => block(b, f),
         ExprKind::Match(on, arms) => {
             visit(on, f);
-            arms.iter().for_each(|(_, _, e)| visit(e, f));
+            for (_, guard, e) in arms {
+                guard.iter().chain([e]).for_each(|e| visit(e, f));
+            }
         }
-        _ => {}
+        ExprKind::Struct(_, fields) => fields.iter().for_each(|(_, e)| visit(e, f)),
+        ExprKind::For(_, over, b, _) | ExprKind::While(over, b, _) => {
+            visit(over, f);
+            block(b, f);
+        }
+        ExprKind::Loop(b, _) => block(b, f),
+        ExprKind::Return(Some(e)) => visit(e, f),
+        ExprKind::Return(None) | ExprKind::Break | ExprKind::Continue | ExprKind::Macro(..) => {}
+        ExprKind::Int(..) | ExprKind::Bool(_) | ExprKind::Text(_) | ExprKind::Name(_) => {}
     }
 }
 
@@ -6893,6 +7037,13 @@ fn modified_vars_expr(e: &Expr, out: &mut BTreeSet<String>) {
             modified_vars_block(b, out);
         }
         ExprKind::Return(Some(v)) => modified_vars_expr(v, out),
+        ExprKind::Macro(_, tokens) => {
+            for part in split_top(tokens, ",") {
+                if let Ok(e) = known_expression(&part, e.line) {
+                    modified_vars_expr(&e, out);
+                }
+            }
+        }
         _ => {}
     }
 }

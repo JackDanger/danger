@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::eval::{Eval, Kind, Reading, State, Ty, Val, World};
 use super::facts::Keys;
-use super::syntax::{known_message_pattern, known_statements, refuse, Parsed, Parser, Pattern, Result};
+use super::syntax::{known_expression, known_message_pattern, known_statements, refuse, Parsed, Parser, Pattern, Result};
 use super::term::{Scalar, Sort, Terms, BOOL, T};
 use crate::ast::{Program, ReceiveArm, StmtKind, Timeout, Tokens};
 use crate::lexer::{render, Token};
@@ -1871,13 +1871,18 @@ impl<'w> Eval<'w> {
     pub fn takes(&mut self, arm: (&[Token], Option<&str>, Option<&Tokens>), from: &Val, message: &Val, line: u32) -> Result<(T, Vals)> {
         let (pattern, sender, guard) = arm;
         let mut bound = Vals::new();
-        let mut fits = self.fits(&message_pattern(pattern, line)?, message, &mut bound, line)?;
+        let pattern = message_pattern(pattern, line)?;
+        let guarded = guard.map(|g| known_expression(g, line)).transpose()?;
+        if super::eval::apart(&pattern, guarded.as_deref(), line)?.is_some() {
+            return refuse(line, "a guard after alternatives: write an arm for each one");
+        }
+        let mut fits = self.fits(&pattern, message, &mut bound, line)?;
         if let Some(name) = sender {
             bound.insert(name.to_owned(), from.clone());
         }
-        if let Some(guard) = guard {
+        if let (Some(guard), Some(e)) = (guard, guarded) {
             self.scopes.push(bound.clone());
-            let v = self.under(fits, true, |s| s.unsigned(|s| s.tokens(guard, line)));
+            let v = self.still(&e, "the guard of a `receive`", |s| s.under(fits, true, |s| s.unsigned(|s| s.tokens(guard, line))));
             self.scopes.pop();
             let v = v?;
             let v = self.truth(v, line)?;
